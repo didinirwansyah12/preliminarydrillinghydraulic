@@ -179,9 +179,163 @@ def bit(Q,rho,tfa,cd=0.95):
     dp=(rho_lbmft3*nozzle_v**2)/(2*gc*cd**2)/144.0
     return dp,tfa
 
-def moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg):
-    """Standard preliminary cutting-slip model used for the in-house HC screen.
-    The model is intentionally independent of ROP and drillpipe RPM.
+# Pang benchmark assumptions used for the inclination-effect prototype benchmark.
+# Pang et al. (2018), Fig. 18: e = 0.5, drill-pipe rotation = 100 rpm,
+# S16 Power-Law mud, 3 mm cuttings, 4% injected concentration.
+# The CTR table below is a digitized/extracted table supplied for this prototype.
+PANG_ECCENTRICITY = 0.5
+PANG_RPM = 100.0
+PANG_VELOCITIES_MS = (0.508, 1.016, 1.524, 2.032)
+PANG_ANGLES_DEG = tuple(range(91))
+PANG_CTR = (
+    (0.92, 0.95, 0.97, 0.98),
+    (0.9, 0.94, 0.96, 0.98),
+    (0.88, 0.92, 0.95, 0.97),
+    (0.86, 0.91, 0.94, 0.96),
+    (0.84, 0.89, 0.93, 0.96),
+    (0.82, 0.88, 0.92, 0.95),
+    (0.8, 0.86, 0.91, 0.94),
+    (0.78, 0.84, 0.9, 0.93),
+    (0.75, 0.82, 0.89, 0.92),
+    (0.73, 0.81, 0.88, 0.92),
+    (0.71, 0.79, 0.87, 0.91),
+    (0.68, 0.77, 0.85, 0.9),
+    (0.66, 0.75, 0.84, 0.89),
+    (0.63, 0.73, 0.83, 0.885),
+    (0.61, 0.71, 0.81, 0.88),
+    (0.58, 0.69, 0.8, 0.875),
+    (0.56, 0.67, 0.78, 0.87),
+    (0.53, 0.65, 0.77, 0.865),
+    (0.5, 0.63, 0.75, 0.86),
+    (0.48, 0.61, 0.74, 0.855),
+    (0.45, 0.59, 0.72, 0.85),
+    (0.43, 0.57, 0.71, 0.845),
+    (0.4, 0.55, 0.69, 0.84),
+    (0.38, 0.53, 0.68, 0.835),
+    (0.35, 0.51, 0.66, 0.83),
+    (0.33, 0.49, 0.65, 0.825),
+    (0.31, 0.47, 0.63, 0.82),
+    (0.28, 0.45, 0.62, 0.815),
+    (0.26, 0.44, 0.6, 0.805),
+    (0.24, 0.42, 0.59, 0.795),
+    (0.22, 0.4, 0.57, 0.785),
+    (0.2, 0.39, 0.56, 0.775),
+    (0.19, 0.37, 0.54, 0.765),
+    (0.18, 0.36, 0.53, 0.755),
+    (0.17, 0.35, 0.52, 0.745),
+    (0.16, 0.34, 0.5, 0.735),
+    (0.15, 0.33, 0.49, 0.725),
+    (0.14, 0.32, 0.48, 0.715),
+    (0.13, 0.31, 0.47, 0.705),
+    (0.12, 0.3, 0.46, 0.695),
+    (0.12, 0.3, 0.45, 0.685),
+    (0.11, 0.29, 0.44, 0.675),
+    (0.11, 0.29, 0.43, 0.665),
+    (0.11, 0.28, 0.42, 0.655),
+    (0.11, 0.28, 0.42, 0.645),
+    (0.11, 0.28, 0.41, 0.638),
+    (0.11, 0.28, 0.41, 0.634),
+    (0.11, 0.28, 0.4, 0.63),
+    (0.11, 0.28, 0.4, 0.626),
+    (0.11, 0.28, 0.39, 0.622),
+    (0.11, 0.28, 0.39, 0.618),
+    (0.11, 0.28, 0.39, 0.614),
+    (0.11, 0.28, 0.39, 0.612),
+    (0.11, 0.28, 0.38, 0.61),
+    (0.11, 0.28, 0.38, 0.608),
+    (0.12, 0.28, 0.38, 0.606),
+    (0.12, 0.28, 0.38, 0.604),
+    (0.12, 0.28, 0.38, 0.602),
+    (0.13, 0.28, 0.38, 0.599),
+    (0.13, 0.28, 0.38, 0.596),
+    (0.13, 0.28, 0.38, 0.592),
+    (0.14, 0.28, 0.38, 0.588),
+    (0.14, 0.29, 0.38, 0.584),
+    (0.14, 0.29, 0.38, 0.58),
+    (0.15, 0.29, 0.38, 0.58),
+    (0.15, 0.29, 0.38, 0.58),
+    (0.16, 0.3, 0.38, 0.58),
+    (0.16, 0.3, 0.39, 0.59),
+    (0.17, 0.3, 0.39, 0.59),
+    (0.18, 0.31, 0.39, 0.59),
+    (0.18, 0.31, 0.4, 0.6),
+    (0.19, 0.32, 0.4, 0.6),
+    (0.2, 0.32, 0.4, 0.6),
+    (0.21, 0.33, 0.41, 0.61),
+    (0.21, 0.33, 0.41, 0.61),
+    (0.22, 0.34, 0.42, 0.62),
+    (0.23, 0.34, 0.42, 0.62),
+    (0.24, 0.35, 0.43, 0.63),
+    (0.25, 0.35, 0.43, 0.63),
+    (0.26, 0.36, 0.44, 0.64),
+    (0.27, 0.36, 0.44, 0.64),
+    (0.28, 0.37, 0.45, 0.65),
+    (0.29, 0.37, 0.45, 0.65),
+    (0.3, 0.38, 0.46, 0.66),
+    (0.31, 0.38, 0.46, 0.66),
+    (0.32, 0.39, 0.47, 0.67),
+    (0.33, 0.39, 0.47, 0.67),
+    (0.34, 0.4, 0.48, 0.68),
+    (0.35, 0.4, 0.48, 0.68),
+    (0.35, 0.41, 0.49, 0.69),
+    (0.35, 0.41, 0.49, 0.69),
+)
+
+def _interp_1d(x, xs, ys):
+    """Linear interpolation with endpoint clamping."""
+    x=float(x)
+    if x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    import bisect
+    i=bisect.bisect_right(xs, x)-1
+    x0,x1=xs[i],xs[i+1]
+    y0,y1=ys[i],ys[i+1]
+    if x1 == x0:
+        return float(y0)
+    return float(y0 + (y1-y0)*(x-x0)/(x1-x0))
+
+def pang_ctr(theta_deg, va_fpm):
+    """Interpolate Pang Fig. 18 CTR over inclination and annular/inlet velocity.
+
+    Pang Fig. 18 provides four inlet-velocity curves. The prototype treats
+    the tool annular velocity as the corresponding velocity coordinate and
+    performs bilinear interpolation in (inclination, velocity). Values outside
+    the published/extracted velocity range are clamped to the nearest curve;
+    inclination is clamped to 0-90 deg.
+    """
+    th=max(0.0,min(90.0,float(theta_deg)))
+    v_ms=max(PANG_VELOCITIES_MS[0], min(PANG_VELOCITIES_MS[-1], float(va_fpm)/196.8503937))
+    # First interpolate inclination for each Pang velocity curve.
+    ctr_by_v=[]
+    for j in range(len(PANG_VELOCITIES_MS)):
+        curve=[row[j] for row in PANG_CTR]
+        ctr_by_v.append(_interp_1d(th, PANG_ANGLES_DEG, curve))
+    return _interp_1d(v_ms, PANG_VELOCITIES_MS, ctr_by_v)
+
+def pang_inclination_factor(theta_deg, va_fpm):
+    """Normalized Pang transport factor = CTR(theta, Va) / CTR(0, Va).
+
+    This is deliberately a normalized, Pang-based empirical correction rather
+    than a published Pang equation. It preserves the existing PDHA vertical
+    model at 0 deg and applies the extracted Fig. 18 inclination trend at the
+    current annular velocity.
+    """
+    ctr_theta=pang_ctr(theta_deg, va_fpm)
+    ctr_vertical=pang_ctr(0.0, va_fpm)
+    if ctr_vertical <= 0:
+        return 1.0
+    return max(0.0, ctr_theta/ctr_vertical)
+
+def moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg,inclination_deg=0.0):
+    """Preliminary cutting-slip model with Pang-based inclination correction.
+
+    Geometric annular velocity is unchanged by inclination. The existing base
+    slip model is evaluated first, then its base transport velocity is scaled
+    by the normalized Pang CTR factor: Vtransport_inc = Vtransport_base * F_inc.
+    The effective slip velocity is back-calculated as Va - Vtransport_inc so
+    the rest of the PDHA hole-cleaning engine remains unchanged.
     """
     if hole<=pipe_od: raise ValueError(f"Hole size {hole:.3f} in must exceed pipe OD {pipe_od:.3f} in.")
     if cutting_size<=0 or cutting_sg<=0 or rho_m<=0 or n<=0 or k<=0: raise ValueError("Invalid hole-cleaning input.")
@@ -189,7 +343,8 @@ def moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg):
     K_moore=510*k
     mu_a=(K_moore/144)*(((hole-pipe_od)/(max(va_fpm,1e-9)/60))**(1-n))*(((2+1/n)/.0208)**n)
     rho_s=cutting_sg*8.3454; delta_rho=rho_s-rho_m
-    if delta_rho<=0: return va_fpm,0.0,va_fpm,0.0
+    if delta_rho<=0:
+        return va_fpm,0.0,va_fpm,0.0,1.0
     v=174*cutting_size*(delta_rho**.667)/((rho_m*max(mu_a,1e-12))**.333)
     for _ in range(30):
         rep=928*rho_m*max(v,1e-12)*cutting_size/max(mu_a,1e-12)
@@ -203,41 +358,38 @@ def moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg):
         v=nv
     rep=928*rho_m*max(v,1e-12)*cutting_size/max(mu_a,1e-12)
     v=max(v,0.0)
-    return va_fpm,v,va_fpm-v,rep
+    vtransport_base=va_fpm-v
+    inc_factor=pang_inclination_factor(inclination_deg,va_fpm)
+    vtransport_inc=vtransport_base*inc_factor
+    vslip_eff=va_fpm-vtransport_inc
+    return va_fpm,vslip_eff,vtransport_inc,rep,inc_factor
 
-def hole_cleaning_interval(Q,rho_m,hole,pipe_od,n,k,rop_mhr,cutting_size,cutting_sg):
-    """In-house preliminary HC screen.
-    Limits: CC <= 5%, transport velocity > 0, annular velocity >= 100 ft/min.
-    CC is a simple volumetric feed-concentration / net-transport model:
-        Co = (ROP_ft/hr * hole^2 / 1471) / (same + Q)
-        CC = Co * Va / Vtransport
+def hole_cleaning_interval(Q,rho_m,hole,pipe_od,n,k,rop_mhr,cutting_size,cutting_sg,inclination_deg=0.0):
+    """In-house preliminary HC screen with Pang-informed inclination effect.
+    Limits: CC <= 5%, transport velocity > 0 ft/min, annular velocity >= 100 ft/min.
     """
-    va,vslip,vtransport,rep=moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg)
+    va,vslip,vtransport,rep,inc_factor=moore_slip_velocity(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg,inclination_deg)
     qcut=rop_mhr*3.28084*hole**2/1471.0
     co=100.0*qcut/(qcut+Q) if (qcut+Q)>0 else float('inf')
     cca=co*va/vtransport if vtransport>0 else float('inf')
     tr=vtransport/va if va>0 else 0.0
     status=(cca<=5.0 and vtransport>0.0 and va>=100.0)
-    return va,vslip,vtransport,tr,cca,rep
+    return va,vslip,vtransport,tr,cca,rep,inc_factor
 
-def hole_cleaning_limits(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg):
-    """Return the maximum ROP allowed at a given flow by the three HC screens."""
-    va,vslip,vtransport,tr,_,rep=hole_cleaning_interval(Q,rho_m,hole,pipe_od,n,k,1.0,cutting_size,cutting_sg)
+def hole_cleaning_limits(Q,rho_m,hole,pipe_od,n,k,cutting_size,cutting_sg,inclination_deg=0.0):
+    """Return maximum ROP allowed at a given flow by the three HC screens."""
+    va,vslip,vtransport,tr,_,rep,inc_factor=hole_cleaning_interval(Q,rho_m,hole,pipe_od,n,k,1.0,cutting_size,cutting_sg,inclination_deg)
     if vtransport<=0 or va<100.0:
-        return {"va":va,"vslip":vslip,"vtransport":vtransport,"tr":tr,"rop_max":float('nan'),"criterion":"Transport Velocity / Annular Velocity","rep":rep}
-    # For fixed Q and geometry, CC scales linearly with ROP in this simplified model.
-    # Solve CC=5% directly rather than relying on a numerical search.
-    # CC = 100 * [A/(A+Q)] * Va/(Va-Vslip), A = ROP_ft/hr * hole^2 / 1471
+        return {"va":va,"vslip":vslip,"vtransport":vtransport,"tr":tr,"rop_max":float('nan'),"criterion":"Transport Velocity / Annular Velocity","rep":rep,"inc_factor":inc_factor}
     target=5.0
     denom_factor=100.0*va/vtransport
     if denom_factor<=0 or target>=denom_factor:
         rop_max=float('inf')
     else:
         amax=target/denom_factor
-        # amax = A/(A+Q) -> A = amax*Q/(1-amax)
         A=amax*Q/(1.0-amax)
         rop_max=A*1471.0/(3.28084*hole**2)
-    return {"va":va,"vslip":vslip,"vtransport":vtransport,"tr":tr,"rop_max":rop_max,"criterion":"Cutting Concentration" if math.isfinite(rop_max) else "None","rep":rep}
+    return {"va":va,"vslip":vslip,"vtransport":vtransport,"tr":tr,"rop_max":rop_max,"criterion":"Cutting Concentration" if math.isfinite(rop_max) else "None","rep":rep,"inc_factor":inc_factor}
 
 def trajectory(td,kop,eob,final_inc,azimuth_deg=0.0):
     eob=max(kop,min(eob,td)); stations=[(0.,0.,azimuth_deg,"Surface"),(float(kop),0.,azimuth_deg,"KOP"),(eob,float(final_inc),azimuth_deg,"EOB"),(float(td),float(final_inc),azimuth_deg,"TD")]
@@ -274,6 +426,146 @@ def pressure_curve(flow_values,params):
                 if e>a: ann_total+=ann(q,mw,e-a,oh,OD,n,k)[0]
         bp=bit(q,mw,tfa)[0]; rows.append([q,surface+motor+ds+bp+ann_total])
     return pd.DataFrame(rows,columns=["Flow Rate (gpm)","Pressure Loss (psi)"])
+
+
+def local_inclination(md, kop, eob, final_inc):
+    """J-type local inclination at measured depth."""
+    if md <= kop or eob <= kop:
+        return 0.0 if md <= kop else float(final_inc)
+    if md < eob:
+        return float(final_inc) * (md - kop) / (eob - kop)
+    return float(final_inc)
+
+
+def dynamic_string_ranges(bit_depth, dp_len, hwdp_len, dc_len):
+    """Return the actual string component ranges from surface to the current bit.
+
+    The BHA moves with bit depth.  The returned ranges are MD intervals occupied
+    by DP/HWDP/DC for this particular bit depth.
+    """
+    bit_depth = float(bit_depth)
+    dc_top = max(0.0, bit_depth - dc_len)
+    hwdp_top = max(0.0, dc_top - hwdp_len)
+    return [
+        ("Drill Pipe", 0.0, hwdp_top),
+        ("HWDP", hwdp_top, dc_top),
+        ("Drill Collar", dc_top, bit_depth),
+    ]
+
+
+def dynamic_component_at(md, bit_depth, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od):
+    """Return the drillstring component/OD occupying MD for a given bit depth."""
+    for name, start, end in dynamic_string_ranges(bit_depth, dp_len, hwdp_len, dc_len):
+        if start <= md < end or (abs(md - end) < 1e-9 and end >= bit_depth):
+            od = {"Drill Pipe": dp_od, "HWDP": hwdp_od, "Drill Collar": dc_od}[name]
+            return name, od
+    # Exact bit-depth endpoint: use the component immediately above the bit.
+    ranges = dynamic_string_ranges(bit_depth, dp_len, hwdp_len, dc_len)
+    for name, start, end in reversed(ranges):
+        if end > start and md <= end + 1e-9:
+            od = {"Drill Pipe": dp_od, "HWDP": hwdp_od, "Drill Collar": dc_od}[name]
+            return name, od
+    return "Drill Collar", dc_od
+
+
+def build_dynamic_hc_segments(bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
+                              casing_id, oh, dp_od, hwdp_od, dc_od):
+    """Split the complete cuttings path (surface -> bit) at all geometry changes.
+
+    Every active wellbore section is retained, including casing.  The moving
+    DP/HWDP/DC positions are recalculated for each bit depth, and the path is
+    further divided into 30 m engineering intervals so inclination can vary
+    through the build section.
+    """
+    bit_depth = min(float(bit_depth), float(td))
+    if bit_depth <= 0:
+        return []
+    ranges = dynamic_string_ranges(bit_depth, dp_len, hwdp_len, dc_len)
+    boundaries = {0.0, bit_depth}
+    if 0.0 < pc < bit_depth:
+        boundaries.add(float(pc))
+    for _, start, end in ranges:
+        if 0.0 < start < bit_depth:
+            boundaries.add(float(start))
+        if 0.0 < end < bit_depth:
+            boundaries.add(float(end))
+    # Preserve the existing 30 m calculation resolution.
+    x = 30.0
+    while x < bit_depth - 1e-9:
+        boundaries.add(x)
+        x += 30.0
+    b = sorted(boundaries)
+    rows = []
+    for a, z in zip(b[:-1], b[1:]):
+        if z - a <= 1e-9:
+            continue
+        mid = 0.5 * (a + z)
+        section = "Casing" if mid < pc else "Open Hole"
+        hole = casing_id if section == "Casing" else oh
+        comp, pod = dynamic_component_at(mid, bit_depth, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od)
+        inc_mid = local_inclination(mid, kop, eob, inc)
+        rows.append({
+            "From MD (m)": a,
+            "To MD (m)": z,
+            "Mid MD (m)": mid,
+            "Section": section,
+            "Drillstring Component": comp,
+            "Hole Size (in)": hole,
+            "Pipe OD (in)": pod,
+            "Inclination (deg)": inc_mid,
+        })
+    return rows
+
+
+def segment_min_flow(mw, hole, pod, n, k, rop, cutting_size, cutting_sg, inclination_deg):
+    """Minimum Q for one active wellbore segment."""
+    def acceptable(q):
+        va, vslip, vt, tr, cc, rep, inc_factor = hole_cleaning_interval(
+            q, mw, hole, pod, n, k, rop, cutting_size, cutting_sg, inclination_deg
+        )
+        return va >= 100.0 and vt > 0.0 and cc <= 5.0
+
+    if hole <= pod:
+        return float("nan"), "Invalid annular geometry"
+    q_av = 100.0 * (hole**2 - pod**2) / 24.5
+    if not math.isfinite(q_av):
+        return float("nan"), "No feasible flowrate"
+    lo = max(1.0, q_av)
+    hi = max(lo * 1.25, lo + 50.0)
+    if not acceptable(hi):
+        for _ in range(30):
+            hi *= 1.5
+            if hi > 20000:
+                return float("nan"), "No feasible flowrate"
+            if acceptable(hi):
+                break
+        else:
+            return float("nan"), "No feasible flowrate"
+    for _ in range(30):
+        mq = 0.5 * (lo + hi)
+        if acceptable(mq):
+            hi = mq
+        else:
+            lo = mq
+    q = hi
+    va, vslip, vt, tr, cc, rep, inc_factor = hole_cleaning_interval(
+        q * 1.000001, mw, hole, pod, n, k, rop, cutting_size, cutting_sg, inclination_deg
+    )
+    margins = {
+        "Cutting Concentration": 5.0 - cc,
+        "Transport Velocity": vt,
+        "Annular Velocity": va - 100.0,
+    }
+    return q, min(margins, key=margins.get)
+
+
+def segment_max_rop(Q, mw, hole, pod, n, k, cutting_size, cutting_sg, inclination_deg):
+    """Maximum ROP for one active segment at the selected flowrate."""
+    lim = hole_cleaning_limits(Q, mw, hole, pod, n, k, cutting_size, cutting_sg, inclination_deg)
+    if lim["vtransport"] <= 0 or lim["va"] < 100.0 or not math.isfinite(lim["rop_max"]):
+        return float("nan"), lim["criterion"]
+    return lim["rop_max"], lim["criterion"]
+
 
 def calculate(p):
     td,pc,kop,eob,inc,casing,oh,dc_len,dc_id,dc_od,hwdp_len,hwdp_id,hwdp_od,hwdp_tj_id,dp_id,dp_od,dp_tj_id,avg_joint_length,mw,r600,r300,Q,tfa,surface,motor,rop,cutting_size,cutting_sg=[p[k] for k in p]
@@ -315,116 +607,204 @@ def calculate(p):
     ann_map={comp:0. for comp in ["Drill Pipe","HWDP","Drill Collar"]}
     for rr in arows: ann_map[rr[0]]+=rr[11]
     ann_labels=[x for x,v in ann_map.items() if v>0]; ann_values=[ann_map[x] for x in ann_labels]
-    def interval_geom(mid):
-        section="Casing" if mid<pc else "Open Hole"; hole=casing["id"] if mid<pc else oh
-        # From surface to TD: DP -> HWDP -> DC.
-        if mid<dp_len: comp,pod="Drill Pipe",dp_od
-        elif mid<dp_len+hwdp_len: comp,pod="HWDP",hwdp_od
-        else: comp,pod="Drill Collar",dc_od
-        return section,comp,hole,pod
-    hc=[]; stations=list(range(30,int(math.floor(td/30))*30+1,30));
-    if not stations or stations[-1]<td: stations.append(float(td))
+    # ------------------------------------------------------------------
+    # Hole cleaning: two complementary views
+    #   1) Local 30 m interval at each bit depth (for HC diagnostics).
+    #   2) Wellbore minimum circulating requirement: at every bit depth,
+    #      calculate ALL active casing/open-hole segments with the actual,
+    #      dynamically positioned DP/HWDP/DC and take the governing Qmin.
+    # ------------------------------------------------------------------
+    def interval_geom(mid, bit_depth=None):
+        """Geometry for a local bit-depth interval.
+
+        When bit_depth is supplied, string component position follows the
+        moving BHA.  This is intentionally different from the static TD
+        string arrangement used for pressure-loss calculations.
+        """
+        bd = float(bit_depth if bit_depth is not None else mid)
+        section = "Casing" if mid < pc else "Open Hole"
+        hole = casing["id"] if section == "Casing" else oh
+        comp, pod = dynamic_component_at(mid, bd, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od)
+        inc_mid = local_inclination(mid, kop, eob, inc)
+        return section, comp, hole, pod, inc_mid
+
+    hc=[]
+    stations=list(range(30,int(math.floor(td/30))*30+1,30))
+    if not stations or stations[-1]<td:
+        stations.append(float(td))
     for md in stations:
-        top=max(0.,md-30); mid=(top+md)/2; sec,comp,hole,pod=interval_geom(mid)
-        try: vals=hole_cleaning_interval(Q,mw,hole,pod,n,k,rop,cutting_size,cutting_sg); hc.append([md,mid,sec,comp,hole,pod,*vals])
-        except Exception: hc.append([md,mid,sec,comp,hole,pod,*([float('nan')]*6)])
-    hc_df=pd.DataFrame(hc,columns=["MD (m)","Mid MD (m)","Section","Drillstring Component","Hole Size (in)","Pipe OD (in)","Annular Velocity (ft/min)","Cutting Slip Velocity (ft/min)","Cutting Transport Velocity (ft/min)","Transport Ratio","Cutting Concentration (%)","Particle Re"])
-    def hc_at(q,mid,rv):
-        sec,comp,hole,pod=interval_geom(mid); return hole_cleaning_interval(q,mw,hole,pod,n,k,rv,cutting_size,cutting_sg)
-    def hc_limits_at(q,mid):
-        sec,comp,hole,pod=interval_geom(mid); return hole_cleaning_limits(q,mw,hole,pod,n,k,cutting_size,cutting_sg)
-    def acceptable(q,mid,rv):
-        va,vslip,vt,tr,cc,rep=hc_at(q,mid,rv)
-        return va>=100.0 and vt>0.0 and cc<=5.0
-    def minq(mid,rv):
-        # Annular-velocity floor is a hard lower bound. Then search for CC/transport compliance.
-        sec,comp,hole,pod=interval_geom(mid)
-        q_av=100.0*(hole**2-pod**2)/24.5
-        if not math.isfinite(q_av): return float('nan')
-        lo=max(1.0,q_av); hi=max(lo*1.25,lo+50.0)
-        if acceptable(hi,mid,rv):
-            for _ in range(45):
-                mq=(lo+hi)/2
-                if acceptable(mq,mid,rv): hi=mq
-                else: lo=mq
-            return hi
-        for _ in range(30):
-            hi*=1.5
-            if hi>20000: return float('nan')
-            if acceptable(hi,mid,rv):
-                for _ in range(45):
-                    mq=(lo+hi)/2
-                    if acceptable(mq,mid,rv): hi=mq
-                    else: lo=mq
-                return hi
-        return float('nan')
-    minflow_rows=[]
-    for rrow in hc:
-        mq=minq(rrow[1],rop)
-        if not math.isfinite(mq):
-            crit="No feasible flowrate"
+        top=max(0.,md-30); mid=(top+md)/2
+        sec,comp,hole,pod,inc_mid=interval_geom(mid, md)
+        try:
+            vals=hole_cleaning_interval(Q,mw,hole,pod,n,k,rop,cutting_size,cutting_sg,inc_mid)
+            hc.append([md,mid,inc_mid,sec,comp,hole,pod,*vals])
+        except Exception:
+            hc.append([md,mid,inc_mid,sec,comp,hole,pod,*([float('nan')]*7)])
+    hc_df=pd.DataFrame(hc,columns=["MD (m)","Mid MD (m)","Inclination (deg)","Section","Drillstring Component","Hole Size (in)","Pipe OD (in)","Annular Velocity (ft/min)","Cutting Slip Velocity (ft/min)","Cutting Transport Velocity (ft/min)","Transport Ratio","Cutting Concentration (%)","Particle Re","Inclination Factor"])
+
+    # Dynamic wellbore calculation.  For each bit depth the cuttings path is
+    # surface -> bit and every active segment is checked.  Casing is included
+    # exactly like open hole; the governing requirement is the maximum Qmin.
+    dynamic_segments_by_depth={
+        float(bit_depth): build_dynamic_hc_segments(
+            bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
+            casing["id"], oh, dp_od, hwdp_od, dc_od
+        )
+        for bit_depth in stations
+    }
+    wb_rows=[]
+    wb_segment_rows=[]
+    for bit_depth in stations:
+        segments=dynamic_segments_by_depth[float(bit_depth)]
+        segment_results=[]
+        for seg in segments:
+            try:
+                mq, crit=segment_min_flow(
+                    mw, seg["Hole Size (in)"], seg["Pipe OD (in)"], n, k,
+                    rop, cutting_size, cutting_sg, seg["Inclination (deg)"]
+                )
+                if math.isfinite(mq):
+                    va,vslip,vt,tr,cc,rep,inc_factor=hole_cleaning_interval(
+                        mq*1.000001, mw, seg["Hole Size (in)"], seg["Pipe OD (in)"],
+                        n, k, rop, cutting_size, cutting_sg, seg["Inclination (deg)"]
+                    )
+                else:
+                    va=vslip=vt=tr=cc=rep=inc_factor=float("nan")
+            except Exception:
+                mq=va=vslip=vt=tr=cc=rep=inc_factor=float("nan")
+                crit="No feasible flowrate"
+            item=dict(seg)
+            item.update({"Minimum Flowrate (gpm)":mq,"Limiting Criterion":crit,
+                         "Annular Velocity (ft/min)":va,"Cutting Slip Velocity (ft/min)":vslip,
+                         "Cutting Transport Velocity (ft/min)":vt,"Transport Ratio":tr,
+                         "Cutting Concentration (%)":cc,"Particle Re":rep,"Inclination Factor":inc_factor})
+            segment_results.append(item)
+            wb_segment_rows.append([bit_depth,item])
+
+        finite=[x for x in segment_results if math.isfinite(x["Minimum Flowrate (gpm)"])]
+        if finite:
+            governing=max(finite,key=lambda x:x["Minimum Flowrate (gpm)"])
+            well_q=governing["Minimum Flowrate (gpm)"]
+            well_crit=governing["Limiting Criterion"]
+            wb_rows.append([
+                bit_depth, well_q, well_crit, governing["Section"], governing["Drillstring Component"],
+                governing["From MD (m)"], governing["To MD (m)"], governing["Hole Size (in)"],
+                governing["Pipe OD (in)"], governing["Inclination (deg)"],
+            ])
         else:
-            va,vslip,vt,tr,cc,rep=hc_at(mq*1.000001,rrow[1],rop)
-            margins={"Cutting Concentration":5.0-cc,"Transport Velocity":vt,"Annular Velocity":va-100.0}
-            crit=min(margins,key=margins.get)
-        minflow_rows.append([rrow[0],mq,crit])
-    minflow=pd.DataFrame(minflow_rows,columns=["Depth (m)","Minimum Flowrate (gpm)","Limiting Criterion"])
+            wb_rows.append([bit_depth,float("nan"),"No feasible flowrate","—","—",float("nan"),float("nan"),float("nan"),float("nan"),float("nan")])
+
+    wellbore_minflow_df=pd.DataFrame(wb_rows,columns=[
+        "Bit Depth (m)","Minimum Flowrate (gpm)","Limiting Criterion","Governing Section",
+        "Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)",
+        "Hole Size (in)","Pipe OD (in)","Inclination (deg)"
+    ])
+    wellbore_segment_df=pd.DataFrame([x[1] | {"Bit Depth (m)":x[0]} for x in wb_segment_rows])
+
+    # Convenience wrappers for the local 30 m bit-depth calculation.
+    def hc_at(q,mid,rv,bit_depth=None):
+        sec,comp,hole,pod,inc_mid=interval_geom(mid, bit_depth if bit_depth is not None else mid)
+        return hole_cleaning_interval(q,mw,hole,pod,n,k,rv,cutting_size,cutting_sg,inc_mid)
+
+    def hc_limits_at(q,mid,bit_depth=None):
+        sec,comp,hole,pod,inc_mid=interval_geom(mid, bit_depth if bit_depth is not None else mid)
+        return hole_cleaning_limits(q,mw,hole,pod,n,k,cutting_size,cutting_sg,inc_mid)
+
+    # Minimum flowrate sensitivity uses the same complete-wellbore moving-string
+    # logic.  This makes each plotted depth answer: "at this bit depth, what Q
+    # is required through the entire active cuttings path?"
+    def dynamic_minq(bit_depth, rv):
+        segments=dynamic_segments_by_depth[float(bit_depth)]
+        results=[]
+        for seg in segments:
+            mq,crit=segment_min_flow(
+                mw, seg["Hole Size (in)"], seg["Pipe OD (in)"], n, k,
+                rv, cutting_size, cutting_sg, seg["Inclination (deg)"]
+            )
+            if crit == "Invalid annular geometry":
+                return float("nan"),crit,seg
+            if math.isfinite(mq):
+                results.append((mq,crit,seg))
+        if not results:
+            return float("nan"),"No feasible flowrate",None
+        mq,crit,seg=max(results,key=lambda x:x[0])
+        return mq,crit,seg
+
+    minflow_rows=[]
+    for bit_depth in stations:
+        mq,crit,seg=dynamic_minq(bit_depth,rop)
+        if seg is None:
+            minflow_rows.append([bit_depth,mq,crit,"—","—",float("nan"),float("nan")])
+        else:
+            minflow_rows.append([
+                bit_depth,mq,crit,seg["Section"],seg["Drillstring Component"],
+                seg["From MD (m)"],seg["To MD (m)"]
+            ])
+    minflow=pd.DataFrame(minflow_rows,columns=[
+        "Depth (m)","Minimum Flowrate (gpm)","Limiting Criterion","Governing Section",
+        "Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)"
+    ])
+
     rop_sensitivity=[rop+i for i in [0,10,20,30,40,50]]
     minflow_sens_rows=[]
-    for rrow in hc:
-        row=[rrow[0]]
+    for bit_depth in stations:
+        row=[bit_depth]
         for rv in rop_sensitivity:
-            row.append(minq(rrow[1],rv))
+            row.append(dynamic_minq(bit_depth,rv)[0])
         minflow_sens_rows.append(row)
     minflow_sens_columns=["Depth (m)"]+[f"{rv:.0f} m/hr" + (" - current ROP" if abs(rv-rop)<1e-9 else "") for rv in rop_sensitivity]
     minflow_sens_df=pd.DataFrame(minflow_sens_rows,columns=minflow_sens_columns)
-    minflow_criteria=[]
-    for rrow in hc:
-        mq=minq(rrow[1],rop)
-        if not math.isfinite(mq):
-            crit="No feasible flowrate"
-        else:
-            va,vslip,vt,tr,cc,rep=hc_at(mq*1.000001,rrow[1],rop)
-            margins={"Cutting Concentration":5.0-cc,"Transport Velocity":vt,"Annular Velocity":va-100.0}
-            crit=min(margins,key=margins.get)
-        minflow_criteria.append(crit)
-    minflow["Limiting Criterion"]=minflow_criteria
-    # Maximum allowable ROP at the current flow, evaluated at each 30 m interval.
+
+    # Maximum allowable ROP is also evaluated through the complete active
+    # wellbore path, so the most restrictive upstream segment governs.
     rop_limits=[]
-    for rrow in hc:
-        lim=hc_limits_at(Q,rrow[1]); rop_limits.append([rrow[0],rrow[1],lim["va"],lim["vslip"],lim["vtransport"],lim["rop_max"],lim["criterion"]])
-    rop_limit_df=pd.DataFrame(rop_limits,columns=["Depth (m)","Mid MD (m)","Annular Velocity (ft/min)","Slip Velocity (ft/min)","Transport Velocity (ft/min)","Maximum ROP (m/hr)","Limiting Criterion"])
+    for bit_depth in stations:
+        segments=dynamic_segments_by_depth[float(bit_depth)]
+        seg_limits=[]
+        feasible=True
+        for seg in segments:
+            lim=hole_cleaning_limits(Q,mw,seg["Hole Size (in)"],seg["Pipe OD (in)"],n,k,cutting_size,cutting_sg,seg["Inclination (deg)"])
+            if lim["vtransport"]<=0 or lim["va"]<100 or not math.isfinite(lim["rop_max"]):
+                feasible=False
+            else:
+                seg_limits.append((lim["rop_max"],lim,seg))
+        if feasible and seg_limits:
+            rr,lim,seg=min(seg_limits,key=lambda x:x[0])
+            rop_limits.append([bit_depth,seg["Mid MD (m)"],lim["va"],lim["vslip"],lim["vtransport"],rr,lim["criterion"],seg["Section"],seg["Drillstring Component"],seg["From MD (m)"],seg["To MD (m)"]])
+        else:
+            rop_limits.append([bit_depth,float("nan"),float("nan"),float("nan"),float("nan"),float("nan"),"Transport Velocity / Annular Velocity","—","—",float("nan"),float("nan")])
+    rop_limit_df=pd.DataFrame(rop_limits,columns=["Depth (m)","Governing Mid MD (m)","Annular Velocity (ft/min)","Slip Velocity (ft/min)","Transport Velocity (ft/min)","Maximum ROP (m/hr)","Limiting Criterion","Governing Section","Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)"])
+
     # Maximum allowable ROP versus depth at five flowrates centered on the input flowrate.
-    # Cases: FL-100, FL-50, FL, FL+50 and FL+100 gpm.
     rop_flow_points=[max(1.0,Q-100.0),max(1.0,Q-50.0),Q,Q+50.0,Q+100.0]
     rop_flow_points=list(dict.fromkeys(rop_flow_points))
     rop_depth_rows=[]
-    for rrow in hc:
-        row=[rrow[0]]
+    for bit_depth in stations:
+        row=[bit_depth]
         for fq in rop_flow_points:
-            lim=hc_limits_at(fq,rrow[1])
-            row.append(lim["rop_max"] if lim["vtransport"]>0 and lim["va"]>=100.0 and math.isfinite(lim["rop_max"]) else float("nan"))
+            segments=build_dynamic_hc_segments(
+                bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
+                casing["id"], oh, dp_od, hwdp_od, dc_od
+            )
+            seg_limits=[]; feasible=True
+            for seg in segments:
+                lim=hole_cleaning_limits(fq,mw,seg["Hole Size (in)"],seg["Pipe OD (in)"],n,k,cutting_size,cutting_sg,seg["Inclination (deg)"])
+                if lim["vtransport"]<=0 or lim["va"]<100 or not math.isfinite(lim["rop_max"]):
+                    feasible=False; break
+                seg_limits.append(lim["rop_max"])
+            row.append(min(seg_limits) if feasible and seg_limits else float("nan"))
         rop_depth_rows.append(row)
     rop_depth_columns=["Depth (m)"]+[f"{fq:.0f} gpm" + (" - current input" if abs(fq-Q)<1e-9 else "") for fq in rop_flow_points]
     rop_depth_df=pd.DataFrame(rop_depth_rows,columns=rop_depth_columns)
-    # Flow-rate / ROP operating envelope at the worst interval. This is the primary screening relationship.
-    flow_points=[max(100.,Q*0.4),max(150.,Q*0.55),max(200.,Q*0.7),max(250.,Q*0.85),Q,max(Q*1.15,Q+50),max(Q*1.35,Q+100),max(Q*1.6,Q+150),max(Q*2.0,Q+300)]
-    flow_points=sorted(set(round(x,1) for x in flow_points if x<=5000))
-    envelope=[]
-    for fq in flow_points:
-        candidates=[]
-        criteria=[]
-        for rrow in hc:
-            lim=hc_limits_at(fq,rrow[1]); candidates.append(lim["rop_max"]); criteria.append(lim["criterion"])
-            if lim["vtransport"]<=0: candidates.append(float('nan'))
-            if lim["va"]<100: candidates.append(float('nan'))
-        finite=[x for x in candidates if math.isfinite(x)]
-        env=min(finite) if finite and len(finite)==len([x for x in candidates if not math.isnan(x)]) else (min(finite) if finite else float('nan'))
-        # A flow is not operationally acceptable if any interval violates AV or transport at any ROP.
-        feasible=all(hc_limits_at(fq,rrow[1])["va"]>=100 and hc_limits_at(fq,rrow[1])["vtransport"]>0 for rrow in hc)
-        envelope.append([fq,env,feasible])
-    envelope_df=pd.DataFrame(envelope,columns=["Flow Rate (gpm)","Maximum Allowable ROP (m/hr)","Hydraulically Feasible"])
-    finite_cc=hc_df["Cutting Concentration (%)"].dropna(); finite_ct=hc_df["Cutting Transport Velocity (ft/min)"].dropna(); worst_cc=float(finite_cc.max()) if len(finite_cc) else float('nan'); worst_cc_md=float(hc_df.loc[hc_df["Cutting Concentration (%)"].idxmax(),"MD (m)"]) if len(finite_cc) else None; worst_ct=float(finite_ct.min()) if len(finite_ct) else float('nan'); worst_ct_md=float(hc_df.loc[hc_df["Cutting Transport Velocity (ft/min)"].idxmin(),"MD (m)"]) if len(finite_ct) else None
+
+    # The flow-rate / ROP operating envelope is intentionally not generated in
+    # the current tool UI.  Keep an empty dataframe for backward compatibility
+    # with older report/session code.
+    envelope_df=pd.DataFrame(columns=["Flow Rate (gpm)","Maximum Allowable ROP (m/hr)","Hydraulically Feasible"])
+
+    finite_cc=hc_df["Cutting Concentration (%)"].dropna(); finite_ct=hc_df["Cutting Transport Velocity (ft/min)"].dropna()
+    worst_cc=float(finite_cc.max()) if len(finite_cc) else float('nan'); worst_cc_md=float(hc_df.loc[hc_df["Cutting Concentration (%)"].idxmax(),"MD (m)"]) if len(finite_cc) else None
+    worst_ct=float(finite_ct.min()) if len(finite_ct) else float('nan'); worst_ct_md=float(hc_df.loc[hc_df["Cutting Transport Velocity (ft/min)"].idxmin(),"MD (m)"]) if len(finite_ct) else None
     finite_rop=rop_limit_df["Maximum ROP (m/hr)"].dropna(); max_allowable_rop=float(finite_rop.min()) if len(finite_rop) else float('nan'); max_allowable_rop_md=float(rop_limit_df.loc[rop_limit_df["Maximum ROP (m/hr)"].idxmin(),"Depth (m)"]) if len(finite_rop) else None
     limiting_criterion="Cutting Concentration" if len(finite_rop) and math.isfinite(max_allowable_rop) else "Transport Velocity / Annular Velocity"
     bit_hp=bdp*Q/1714
@@ -473,12 +853,12 @@ def minflow_sensitivity_fig(df):
     fig=go.Figure()
     for col in df.columns[1:]:
         fig.add_trace(go.Scatter(x=df[col],y=df["Depth (m)"],mode="lines",name=col,hovertemplate=f"{col}<br>Minimum Flow: %{{x:.0f}} gpm<br>Depth: %{{y:.0f}} m<extra></extra>"))
-    fig.update_layout(height=460,margin=dict(l=55,r=20,t=45,b=50),xaxis_title="Minimum Flowrate (gpm)",yaxis_title="Depth (m)",yaxis=dict(autorange="reversed"),hovermode="y unified",legend_title="ROP Sensitivity")
+    fig.update_layout(height=460,margin=dict(l=55,r=20,t=45,b=50),xaxis_title="Minimum Required Flowrate (gpm)",yaxis_title="Bit Depth (m)",yaxis=dict(autorange="reversed"),hovermode="y unified",legend_title="ROP Sensitivity")
     return fig
 
 def matplotlib_minflow(df,pc):
     import matplotlib.pyplot as plt
-    fig,ax=plt.subplots(figsize=(7,3)); v=df.dropna(); ax.plot(v.iloc[:,1],v.iloc[:,0],linewidth=2); ax.axhline(pc,linestyle="--",linewidth=1.2); ax.set_xlabel("Minimum Flowrate (gpm)"); ax.set_ylabel("Depth (m)"); ax.set_title("Minimum Flowrate vs Depth"); ax.invert_yaxis(); ax.grid(True,alpha=.25); fig.tight_layout(); return fig
+    fig,ax=plt.subplots(figsize=(7,3)); v=df.dropna(); ax.plot(v.iloc[:,1],v.iloc[:,0],linewidth=2); ax.axhline(pc,linestyle="--",linewidth=1.2); ax.set_xlabel("Minimum Required Flowrate (gpm)"); ax.set_ylabel("Bit Depth (m)"); ax.set_title("Wellbore Minimum Circulating Flowrate vs Bit Depth"); ax.invert_yaxis(); ax.grid(True,alpha=.25); fig.tight_layout(); return fig
 
 def matplotlib_rop(df):
     import matplotlib.pyplot as plt
@@ -648,10 +1028,11 @@ def make_pdf(r,meta,schematic,pressure_curve_df):
         ("Drillstring pressure loss", "Pressure loss is calculated for DP, HWDP and DC body sections using the Power Law formulation. DP and HWDP internal tool-joint (ITJ) losses are added using the implemented minor-loss correlation. DC ITJ loss is not included."),
         ("Annulus pressure loss", "Annular pressure loss is calculated by section using the applicable hole diameter and drillstring OD, including the casing/open-hole transition."),
         ("Bit hydraulics", "Bit pressure loss is calculated from flowrate, mud density, TFA and an internal discharge coefficient of 0.95. Bit HP, power at bit, nozzle velocity, HSI and impact force are then derived."),
-        ("Hole-cleaning screening", "The tool evaluates each 30 m interval using three independent screening limits: Cutting Concentration ≤ 5%, Transport Velocity > 0 ft/min, and Annular Velocity ≥ 100 ft/min."),
-        ("Hole-cleaning calculation method", "Annular Velocity is calculated from the flowrate and annular area using Va = 24.5Q/(Dh² − Dp²), with velocity in ft/min, Q in gpm, and diameters in inches. Cutting Concentration is calculated from the volumetric feed concentration Co and the net transport velocity: Co = [ROP(ft/hr)·Dh²/1471] / [ROP(ft/hr)·Dh²/1471 + Q], and CC = Co·Va/Vtransport. Transport Velocity is calculated as Vtransport = Va − Vslip, where Vslip is obtained from the implemented preliminary cutting-slip model using mud rheology, cutting size and density, and fluid density."),
-        ("Minimum flowrate", "For each depth interval, minimum flowrate is searched from the annular-velocity floor upward until all three hole-cleaning criteria are satisfied."),
-        ("Maximum allowable ROP", "At the selected flowrate, maximum allowable ROP is evaluated at each depth by solving the Cutting Concentration limit while also checking transport and annular-velocity conditions."),
+        ("Hole-cleaning screening", "At every bit depth, all active wellbore segments from the bit to surface are evaluated, including both casing and open hole. Each segment is checked against three independent screening limits: Cutting Concentration ≤ 5%, Transport Velocity > 0 ft/min, and Annular Velocity ≥ 100 ft/min."),
+        ("Dynamic drillstring position", "The DP, HWDP and DC positions are recalculated for every bit depth. The actual string component occupying each casing/open-hole segment is therefore used in the local annular geometry; the string is not treated as a fixed surface-to-TD arrangement for hole-cleaning analysis."),
+        ("Hole-cleaning calculation method", "Annular Velocity is calculated from the flowrate and local annular area using Va = 24.5Q/(Dh² − Dp²), with velocity in ft/min, Q in gpm, and diameters in inches. Cutting Concentration is calculated from the volumetric feed concentration Co and the net transport velocity: Co = [ROP(ft/hr)·Dh²/1471] / [ROP(ft/hr)·Dh²/1471 + Q], and CC = Co·Va/Vtransport. Transport Velocity is first calculated from the existing preliminary cutting-slip model as Vtransport,base = Va − Vslip,base. For non-vertical intervals, an internal empirical inclination factor F_inc is determined as a function of inclination and annular velocity. The adjusted transport velocity is Vtransport,inc = Vtransport,base × F_inc; effective slip is then back-calculated as Vslip,eff = Va − Vtransport,inc. The geometric annular velocity itself is not modified by inclination."),
+        ("Wellbore minimum circulating flowrate", "For each bit depth, minimum flowrate is solved for every active segment. The wellbore requirement is the maximum of those segment requirements: Qmin,wellbore = max(Qmin,segment). The governing segment and criterion are retained in the detailed results."),
+        ("Maximum allowable ROP", "At the selected flowrate, maximum allowable ROP is evaluated across the complete active wellbore path at each bit depth. The most restrictive segment governs the reported maximum allowable ROP."),
     ]
     for name,desc in methodology:
         story += [P(f"<b>{name}</b>",body),P(desc,body)]
@@ -697,17 +1078,20 @@ def make_pdf(r,meta,schematic,pressure_curve_df):
 
     # 7. Detailed Assessment Result — requested tables included.
     story += [PageBreak(),P("7. Attachment - Detailed Assessment Result",h1),P(f"7.1 Maximum Allowable ROP by Depth at {r['Q']:,.0f} gpm",h2)]
-    story.append(df_table(r['rop_limit_df'].round(2),widths=[20*mm,22*mm,31*mm,28*mm,31*mm,29*mm,39*mm]))
-    story += [P("7.2 Minimum Flowrate by Depth",h2)]
-    story.append(df_table(r['minflow'].round(2),widths=[28*mm,48*mm,62*mm]))
+    rop_rep=r['rop_limit_df'][["Depth (m)","Maximum ROP (m/hr)","Limiting Criterion","Governing Section","Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)"]].copy().round(2)
+    story.append(df_table(rop_rep,widths=[18*mm,28*mm,30*mm,25*mm,34*mm,22*mm,22*mm]))
+    story += [P("7.2 Wellbore Minimum Circulating Flowrate by Bit Depth",h2)]
+    mf=r['minflow'][["Depth (m)","Minimum Flowrate (gpm)","Limiting Criterion","Governing Section","Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)"]].copy().round(2)
+    story.append(df_table(mf,widths=[18*mm,27*mm,29*mm,23*mm,30*mm,21*mm,21*mm]))
     story += [P("7.3 Drillstring Pressure Loss — Detailed (DP/HWDP Body + ITJ + DC)",h2),P(f"ITJ inputs: DP ID {r['dp_tj_id']:.3f} in | HWDP ID {r['hwdp_tj_id']:.3f} in | Average Joint Length {r['avg_joint_length']:.3f} m | Total Internal ITJ Loss {r['tj_loss']:.1f} psi",small)]
     prows=pd.DataFrame(r['prows'],columns=["Component","Length / Connections","ID (in)","Velocity (ft/s)","Reynolds","Flow Regime / TJ K","Fanning f / Ktj","Pressure Loss (psi)"]).round(2)
     story.append(df_table(prows,widths=[24*mm,30*mm,20*mm,25*mm,25*mm,34*mm,26*mm,22*mm]))
     story += [P("7.4 Annulus Pressure Loss — Detailed",h2)]
     arows=pd.DataFrame(r['arows'],columns=["Component","MD From (m)","MD To (m)","Length (m)","Hole ID (in)","Pipe OD (in)","Section","Velocity (ft/s)","Reynolds","Flow Regime","Fanning f","Pressure Loss (psi)"]).round(2)
     story.append(df_table(arows,widths=[22*mm,18*mm,18*mm,18*mm,22*mm,20*mm,23*mm,24*mm,23*mm,24*mm,20*mm,20*mm]))
-    story += [P("7.5 Hole Cleaning — 30 m Interval",h2)]
-    story.append(df_table(r['hc_df'].drop(columns=['Transport Ratio']).round(2),widths=[17*mm,18*mm,23*mm,26*mm,19*mm,18*mm,24*mm,25*mm,27*mm,24*mm,20*mm,18*mm]))
+    story += [P("7.5 Hole Cleaning — 30 m Local Interval",h2)]
+    local_hc=r['hc_df'].drop(columns=['Transport Ratio','Inclination Factor']).round(2)
+    story.append(df_table(local_hc,widths=[17*mm,18*mm,20*mm,23*mm,26*mm,19*mm,18*mm,24*mm,25*mm,27*mm,24*mm,20*mm]))
 
     doc.build(story,canvasmaker=NumberedCanvas)
     buf.seek(0); return buf.getvalue()
@@ -820,8 +1204,9 @@ if r:
 
     st.markdown("**Maximum Allowable ROP vs Depth**")
     st.plotly_chart(rop_depth_fig(r["rop_depth_df"]),use_container_width=True,key="max_rop_vs_depth")
-    st.markdown("**Minimum Flowrate vs Depth**")
+    st.markdown("**Wellbore Minimum Circulating Flowrate vs Bit Depth**")
     st.plotly_chart(minflow_sensitivity_fig(r["minflow_sens_df"]),use_container_width=True,key="minimum_flowrate_vs_depth")
+    st.caption("At each bit depth, the tool checks every active casing/open-hole segment with the dynamically positioned DP/HWDP/DC. The reported minimum flowrate is the governing maximum Qmin among those segments.")
 
     st.markdown('<div class="result">Detailed Pressure Loss & Hole Cleaning</div>',unsafe_allow_html=True)
     traj_display=r["traj"]
@@ -837,11 +1222,13 @@ if r:
     st.markdown("**Annulus Pressure Loss — Detailed**")
     st.dataframe(pd.DataFrame(r["arows"],columns=["Component","MD From (m)","MD To (m)","Length (m)","Hole ID (in)","Pipe OD (in)","Section","Velocity (ft/s)","Reynolds","Flow Regime","Fanning f","Pressure Loss (psi)"]).style.format({"MD From (m)":"{:,.0f}","MD To (m)":"{:,.0f}","Length (m)":"{:,.1f}","Hole ID (in)":"{:,.3f}","Pipe OD (in)":"{:,.3f}","Velocity (ft/s)":"{:,.2f}","Reynolds":"{:,.0f}","Fanning f":"{:,.4f}","ΔP (psi)":"{:,.1f}"}),use_container_width=True,hide_index=True)
     st.markdown("**Hole Cleaning — 30 m Interval**")
-    st.dataframe(r["hc_df"].drop(columns=["Transport Ratio"]).style.format({c:"{:,.2f}" for c in r["hc_df"].columns if c not in ["Section","Drillstring Component"]}),use_container_width=True,hide_index=True)
+    st.dataframe(r["hc_df"].drop(columns=["Transport Ratio","Inclination Factor"]).style.format({c:"{:,.2f}" for c in r["hc_df"].columns if c not in ["Section","Drillstring Component","Inclination Factor"]}),use_container_width=True,hide_index=True)
     st.markdown("**Maximum Allowable ROP by Depth — Current Input Flowrate**")
-    st.dataframe(r["rop_limit_df"].style.format({c:"{:,.2f}" for c in r["rop_limit_df"].columns if c not in ["Limiting Criterion"]}),use_container_width=True,hide_index=True)
-    st.markdown("**Minimum Flowrate by Depth**")
-    st.dataframe(r["minflow"].style.format({"Depth (m)":"{:,.0f}","Minimum Flowrate (gpm)":"{:,.1f}"}),use_container_width=True,hide_index=True)
+    rop_limit_display = r["rop_limit_df"].copy()
+    rop_numeric_cols = rop_limit_display.select_dtypes(include="number").columns.tolist()
+    st.dataframe(rop_limit_display.style.format({c: "{:,.2f}" for c in rop_numeric_cols}), use_container_width=True, hide_index=True)
+    st.markdown("**Wellbore Minimum Circulating Flowrate by Bit Depth**")
+    st.dataframe(r["minflow"].style.format({"Depth (m)":"{:,.0f}","Minimum Flowrate (gpm)":"{:,.1f}","Governing From MD (m)":"{:,.0f}","Governing To MD (m)":"{:,.0f}"}),use_container_width=True,hide_index=True)
 
     st.divider(); st.markdown("### Generate Report")
     if st.button("Generate PDF Report",type="secondary",use_container_width=True):

@@ -1,4 +1,5 @@
 import math
+import re
 from pathlib import Path
 import os
 import io
@@ -9,10 +10,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 APP_DIR = Path(__file__).parent
 ICON_PATH = APP_DIR / "assets" / "DrillingHydraulicsIcon_256.png"
-st.set_page_config(page_title="Preliminary Drilling Hydraulic Assessment", page_icon=str(ICON_PATH), layout="wide")
 
 # Header styling. The actual icon is rendered with Streamlit so it remains reliable on Streamlit Cloud.
-st.markdown("""
+PAGE_CSS = """
 <style>
 .block-container{max-width:1500px;padding-top:1.0rem;padding-bottom:1.2rem}
 .pdha-spacer{height:2.2rem!important;line-height:2.2rem!important;display:block!important}
@@ -30,9 +30,9 @@ st.markdown("""
 .section{color:#073b73;font-weight:800;font-size:18px;margin:.3rem 0 .45rem}.result{color:#0b63b6;font-weight:800;font-size:18px;margin:.3rem 0 .45rem}
 [data-testid="stMetric"]{border:1px solid #d5dde6;border-radius:7px;padding:5px}
 </style>
-""", unsafe_allow_html=True)
+"""
 
-st.markdown("""
+HEADER_HTML = """
 <div class="pdha-header-wrap">
   <div class="pdha-title-row">
     <img class="pdha-tool-icon" src="data:image/png;base64,ICON_BASE64_PLACEHOLDER" alt="Hydraulic Tool Icon">
@@ -43,7 +43,13 @@ st.markdown("""
   </div>
   <div class="pdha-note">This prototype is intended for preliminary assessment only. It is not a replacement for detailed drilling hydraulic analysis from Mud Company.</div>
 </div>
-""".replace("ICON_BASE64_PLACEHOLDER", __import__("base64").b64encode(ICON_PATH.read_bytes()).decode("ascii")), unsafe_allow_html=True)
+"""
+
+def _render_shell():
+    st.set_page_config(page_title="Preliminary Drilling Hydraulic Assessment", page_icon=str(ICON_PATH), layout="wide")
+    st.markdown(PAGE_CSS, unsafe_allow_html=True)
+    icon_b64=__import__("base64").b64encode(ICON_PATH.read_bytes()).decode("ascii")
+    st.markdown(HEADER_HTML.replace("ICON_BASE64_PLACEHOLDER", icon_b64), unsafe_allow_html=True)
 
 API_CASING = {
     "9-5/8 in × 29.30 lb/ft":{"od":9.625,"id":9.063,"drift":8.907},"9-5/8 in × 32.30 lb/ft":{"od":9.625,"id":9.001,"drift":8.845},"9-5/8 in × 36.00 lb/ft":{"od":9.625,"id":8.921,"drift":8.765},"9-5/8 in × 40.00 lb/ft":{"od":9.625,"id":8.835,"drift":8.679},"9-5/8 in × 47.00 lb/ft":{"od":9.625,"id":8.681,"drift":8.525},
@@ -408,6 +414,819 @@ def trajectory(td,kop,eob,final_inc,azimuth_deg=0.0):
         out.append([cur[3],md2,i2,a2,dTVD if False else TVD,N,E,math.hypot(N,E),dls])
     return pd.DataFrame(out,columns=["Point","MD (m)","Inc (°)","Azi (°)","TVD (m)","Northing (m)","Easting (m)","Displacement (m)","DLS (°/30m)"])
 
+
+def _norm_header(value):
+    """Normalize an Excel header so unit suffixes and punctuation do not matter."""
+    s=str(value).strip().lower().replace("°"," deg ")
+    s=re.sub(r"\(.*?\)"," ",s)
+    s=s.replace("_"," ").replace("-"," ").replace("/"," ")
+    s=re.sub(r"[^a-z0-9\s]"," ",s)
+    s=re.sub(r"\s+"," ",s).strip()
+    tokens=[t for t in s.split() if t not in {"m","ft","deg","degree","degrees","in","inch","inches","psi","ppg"}]
+    return " ".join(tokens)
+
+
+def _pick_header(columns, ranked_aliases, used):
+    for alias in ranked_aliases:
+        for col in columns:
+            if col in used:
+                continue
+            if _norm_header(col)==alias:
+                return col
+    return None
+
+
+def _map_headers(columns, groups):
+    """groups is an ordered list of (key, ranked aliases). More specific groups should come first."""
+    used=set(); mapping={}
+    for key, aliases in groups:
+        col=_pick_header(columns, aliases, used)
+        if col is not None:
+            mapping[key]=col
+            used.add(col)
+    return mapping
+
+
+def _as_float(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s=value.strip()
+        if s=="" or s.lower() in {"nan","none","null","-","—"}:
+            return None
+        s=s.replace(" ","").replace("°","")
+        s=re.sub(r"(deg|degrees|degree|meters|meter|ft|psi|in)$","",s,flags=re.IGNORECASE)
+        if s.count(",")==1 and "." not in s:
+            s=s.replace(",",".")
+        else:
+            s=s.replace(",","")
+        return float(s)
+    try:
+        if pd.isna(value):
+            return None
+    except TypeError:
+        pass
+    return float(value)
+
+
+def _is_auto(value):
+    if value is None:
+        return True
+    try:
+        if not isinstance(value, str) and pd.isna(value):
+            return True
+    except TypeError:
+        pass
+    if isinstance(value, str) and value.strip().lower() in {"","auto","automatic","autofill","auto-fill","auto fill"}:
+        return True
+    return False
+
+
+def _load_excel(source):
+    name=getattr(source,"name","") or ""
+    if hasattr(source,"read") and not isinstance(source,(str,Path)):
+        data=source.read()
+        if hasattr(source,"seek"):
+            try: source.seek(0)
+            except Exception: pass
+        bio=io.BytesIO(data)
+    elif isinstance(source,(bytes,bytearray)):
+        bio=io.BytesIO(source); name=""
+    else:
+        bio=source
+        name=str(source)
+    ext=Path(name).suffix.lower()
+    engine="xlrd" if ext==".xls" else "openpyxl"
+    try:
+        return pd.ExcelFile(bio, engine=engine)
+    except Exception:
+        if hasattr(bio,"seek"):
+            bio.seek(0)
+        return pd.ExcelFile(bio)
+
+
+def _sheet_names_prefer(xl, preferred):
+    names=list(xl.sheet_names)
+    preferred={p.lower() for p in preferred}
+    ordered=[n for n in names if n.strip().lower() in preferred]
+    ordered+=[n for n in names if n.strip().lower() not in preferred and n.strip().lower() not in {"notes","note","instructions","readme"}]
+    return ordered or names
+
+
+def _table_from_sheet(xl, sheet, required_keys, groups):
+    raw=pd.read_excel(xl, sheet_name=sheet, header=None, dtype=object)
+    if raw is None or raw.empty:
+        return None, {}, None
+    raw=raw.dropna(axis=0, how="all").dropna(axis=1, how="all")
+    if raw.empty:
+        return None, {}, None
+    raw=raw.reset_index(drop=True)
+    scan=min(8, len(raw))
+    for i in range(scan):
+        headers=[]
+        for j in range(raw.shape[1]):
+            val=raw.iloc[i,j]
+            headers.append("" if val is None or (isinstance(val,float) and math.isnan(val)) else str(val).strip())
+        mapping=_map_headers(headers, groups)
+        if all(k in mapping for k in required_keys):
+            body=raw.iloc[i+1:].copy()
+            body.columns=headers
+            # Excel row number of the header (1-based) is unknown if rows were dropped; keep iloc offset.
+            body.attrs["header_offset"]=i
+            return body, mapping, i
+    return None, {}, None
+
+
+_SURVEY_GROUPS=[
+    ("azi", ["grid azimuth","true azimuth","azimuth","azm","azi","az"]),
+    ("inc", ["inclination angle","inclination","incl","inc","deviation","dev"]),
+    ("md", ["measured depth","survey depth","hole depth","md","depth"]),
+]
+
+
+def survey_template_bytes():
+    """Single-sheet survey template. The tool calculates the trajectory; this file has no formulas."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    wb=Workbook(); ws=wb.active; ws.title="Survey"
+    headers=["MD (m)","Inc (deg)","Azimuth (deg)"]
+    example=[(0,0,0),(400,0,45),(700,30,45),(2500,30,45)]
+    header_fill=PatternFill("solid", fgColor="1F4E79")
+    thin=Border(
+        left=Side(style="thin", color="D9E2F3"), right=Side(style="thin", color="D9E2F3"),
+        top=Side(style="thin", color="D9E2F3"), bottom=Side(style="thin", color="D9E2F3"))
+    for col, text in enumerate(headers, start=1):
+        cell=ws.cell(1, col, text)
+        cell.font=Font(bold=True, color="FFFFFF", name="Calibri", size=12)
+        cell.fill=header_fill
+        cell.alignment=Alignment(horizontal="center")
+    for r, row in enumerate(example, start=2):
+        for c, val in enumerate(row, start=1):
+            cell=ws.cell(r, c, val)
+            cell.font=Font(name="Calibri", size=11)
+            cell.border=thin
+            cell.alignment=Alignment(horizontal="center")
+            cell.number_format="0.00"
+    ws.column_dimensions["A"].width=16
+    ws.column_dimensions["B"].width=16
+    ws.column_dimensions["C"].width=18
+    ws.auto_filter.ref="A1:C5"
+    ws.freeze_panes="A2"
+    bio=io.BytesIO(); wb.save(bio); return bio.getvalue()
+
+
+def parse_survey_excel(source):
+    """Read MD / Inc / Azimuth from an Excel survey.
+
+    Returns (dataframe with columns MD, Inc, Azi, errors, warnings).
+    The dataframe is None when errors is non-empty. MD is strictly increasing
+    and, when the file does not start at surface, a tie-in at MD 0 m is added
+    that holds the first survey inclination.
+    """
+    errors=[]; warnings=[]
+    try:
+        xl=_load_excel(source)
+    except Exception as exc:
+        return None, [f"Could not read the Excel survey ({exc}). Save the file as .xlsx or .xls and try again."], []
+    table=mapping=None
+    for sheet in _sheet_names_prefer(xl, ("survey","well survey","directional survey","trajectory")):
+        table, mapping, header_i=_table_from_sheet(xl, sheet, ("md","inc","azi"), _SURVEY_GROUPS)
+        if table is not None:
+            break
+    if table is None:
+        found=[]
+        try:
+            peek=pd.read_excel(xl, sheet_name=0, nrows=1)
+            found=[str(c) for c in peek.columns]
+        except Exception:
+            found=[]
+        return None, ["The survey must contain MD, Inc, and Azimuth columns. Recognized headers include MD, Measured Depth, Inc, Inclination, Azi, and Azimuth." + (f" Found: {', '.join(found)}." if found else "")], []
+    md_col, inc_col, azi_col=mapping["md"], mapping["inc"], mapping["azi"]
+    rows=[]
+    excel_row0=header_i+2
+    for offset, rec in enumerate(table.itertuples(index=False)):
+        # itertuples does not help with duplicate column names; use iloc.
+        raw_md=table.iloc[offset][md_col]
+        raw_inc=table.iloc[offset][inc_col]
+        raw_azi=table.iloc[offset][azi_col]
+        if _is_auto(raw_md) and _is_auto(raw_inc) and _is_auto(raw_azi):
+            continue
+        excel_row=excel_row0+offset
+        try:
+            md=_as_float(raw_md); inc=_as_float(raw_inc); azi=_as_float(raw_azi)
+        except (TypeError, ValueError):
+            errors.append(f"Row {excel_row}: MD, Inc, and Azimuth must be numeric.")
+            continue
+        if md is None or inc is None or azi is None:
+            errors.append(f"Row {excel_row}: MD, Inc, and Azimuth are required on every survey station.")
+            continue
+        if not math.isfinite(md) or not math.isfinite(inc) or not math.isfinite(azi):
+            errors.append(f"Row {excel_row}: MD, Inc, and Azimuth must be finite numbers.")
+            continue
+        if md<0:
+            errors.append(f"Row {excel_row}: MD ({md:g} m) cannot be negative.")
+        if inc<0 or inc>180:
+            errors.append(f"Row {excel_row}: Inclination ({inc:g}°) must be between 0 and 180.")
+        rows.append((excel_row, md, inc, azi%360.0))
+    if errors:
+        return None, errors, warnings
+    if len(rows)<2:
+        return None, ["The survey needs at least two stations (MD, Inc, Azimuth)."], warnings
+    for (row_a, md_a, _, _), (row_b, md_b, _, _) in zip(rows, rows[1:]):
+        if md_b<=md_a+1e-9:
+            errors.append(f"Measured depth must increase down the well. Row {row_b} (MD {md_b:g} m) is not deeper than row {row_a} (MD {md_a:g} m).")
+    if errors:
+        return None, errors, warnings
+    if rows[0][1]>1e-6:
+        warnings.append(
+            f"Survey starts at MD {rows[0][1]:.2f} m. A surface tie-in was added at MD 0 m holding inclination {rows[0][2]:.2f}° and azimuth {rows[0][3]:.2f}°."
+        )
+        rows=[(1, 0.0, rows[0][2], rows[0][3])]+rows
+    if rows[-1][1]>20000:
+        errors.append(f"Survey TD ({rows[-1][1]:,.1f} m) is outside the supported range (0–20,000 m).")
+        return None, errors, warnings
+    df=pd.DataFrame({"MD":[r[1] for r in rows], "Inc":[r[2] for r in rows], "Azi":[r[3] for r in rows]})
+    return df, [], warnings
+
+
+def previous_casing_error(previous_casing_depth, td):
+    """Survey-mode check: the previous casing shoe must be above TD."""
+    if td is None:
+        return "Upload a valid well survey before calculating."
+    if not (float(previous_casing_depth)<float(td)):
+        return f"Previous casing depth ({float(previous_casing_depth):,.1f} m) must be less than survey TD ({float(td):,.1f} m)."
+    return None
+
+
+def _dogleg_rf(i1, a1, i2, a2):
+    """Minimum-curvature dogleg (rad) and ratio factor. Same formulation as trajectory()."""
+    i1r,i2r=math.radians(i1),math.radians(i2)
+    a1r,a2r=math.radians(a1),math.radians(a2)
+    cos_dl=math.cos(i1r)*math.cos(i2r)+math.sin(i1r)*math.sin(i2r)*math.cos(a2r-a1r)
+    dl=math.acos(max(-1.0, min(1.0, cos_dl)))
+    rf=1.0 if abs(dl)<1e-10 else (2.0/dl)*math.tan(dl/2.0)
+    return dl, rf, i1r, i2r, a1r, a2r
+
+
+def min_curvature_trajectory(survey_df, vs_azimuth_deg=None):
+    """Minimum-curvature TVD, North, East, DLS, closure, and vertical section.
+
+    Vertical section is projected onto the closure direction at TD when
+    vs_azimuth_deg is omitted, so vertical section at TD equals closure distance.
+    """
+    mds=[float(x) for x in survey_df["MD"].tolist()]
+    incs=[float(x) for x in survey_df["Inc"].tolist()]
+    azis=[float(x) for x in survey_df["Azi"].tolist()]
+    if len(mds)<1:
+        raise ValueError("Survey has no stations.")
+    north=[0.0]; east=[0.0]; tvd=[0.0]; dls=[0.0]
+    # Integrate from the first station. A non-zero first MD is treated as a hold
+    # from surface only when the parser inserted that tie-in; callers that pass
+    # an already-tied survey start at MD 0 with N=E=TVD=0.
+    if mds[0]!=0.0:
+        north[0]=0.0; east[0]=0.0; tvd[0]=0.0
+    for i in range(1, len(mds)):
+        dmd=mds[i]-mds[i-1]
+        dl,rf,i1r,i2r,a1r,a2r=_dogleg_rf(incs[i-1], azis[i-1], incs[i], azis[i])
+        dN=dmd/2.0*(math.sin(i1r)*math.cos(a1r)+math.sin(i2r)*math.cos(a2r))*rf
+        dE=dmd/2.0*(math.sin(i1r)*math.sin(a1r)+math.sin(i2r)*math.sin(a2r))*rf
+        dT=dmd/2.0*(math.cos(i1r)+math.cos(i2r))*rf
+        north.append(north[-1]+dN); east.append(east[-1]+dE); tvd.append(tvd[-1]+dT)
+        dls.append(math.degrees(dl)/dmd*30.0 if dmd else 0.0)
+    closure=[math.hypot(n,e) for n,e in zip(north, east)]
+    if vs_azimuth_deg is None:
+        if closure[-1]<1e-8:
+            vs_azimuth_deg=azis[-1]
+        else:
+            vs_azimuth_deg=math.degrees(math.atan2(east[-1], north[-1]))%360.0
+    vs_r=math.radians(vs_azimuth_deg)
+    vertical=[n*math.cos(vs_r)+e*math.sin(vs_r) for n,e in zip(north, east)]
+    closure_azi=[(math.degrees(math.atan2(e,n))%360.0 if math.hypot(n,e)>=1e-8 else float(vs_azimuth_deg)) for n,e in zip(north, east)]
+    points=[]
+    for i, md in enumerate(mds):
+        if i==0 and abs(md)<1e-9:
+            points.append("Surface")
+        elif i==len(mds)-1:
+            points.append("TD")
+        else:
+            points.append(f"S{i}")
+    out=pd.DataFrame({
+        "Point":points,
+        "MD (m)":mds,
+        "Inc (°)":incs,
+        "Azi (°)":azis,
+        "TVD (m)":tvd,
+        "Northing (m)":north,
+        "Easting (m)":east,
+        "Displacement (m)":closure,
+        "DLS (°/30m)":dls,
+        "Vertical Section (m)":vertical,
+        "Closure Azimuth (°)":closure_azi,
+    })
+    out.attrs["vs_azimuth_deg"]=float(vs_azimuth_deg)
+    return out
+
+
+def _survey_arrays(survey_df):
+    return (
+        [float(x) for x in survey_df["MD"].tolist()],
+        [float(x) for x in survey_df["Inc"].tolist()],
+        [float(x) for x in survey_df["Azi"].tolist()],
+    )
+
+
+def _attitude_vector(inc_deg, azi_deg):
+    i=math.radians(inc_deg); a=math.radians(azi_deg)
+    return (math.sin(i)*math.cos(a), math.sin(i)*math.sin(a), math.cos(i))
+
+
+def survey_inclination_arrays(mds, incs, azis, md):
+    """Minimum-curvature inclination at MD (spherical interpolation along the arc)."""
+    import bisect
+    md=float(md)
+    if md<=mds[0]:
+        return float(incs[0])
+    if md>=mds[-1]:
+        return float(incs[-1])
+    i=bisect.bisect_right(mds, md)-1
+    md1,md2=mds[i],mds[i+1]
+    span=md2-md1
+    s=0.0 if span<=0 else (md-md1)/span
+    i1,i2=incs[i],incs[i+1]
+    a1,a2=azis[i],azis[i+1]
+    beta=_dogleg_rf(i1,a1,i2,a2)[0]
+    t1=_attitude_vector(i1,a1); t2=_attitude_vector(i2,a2)
+    sin_b=math.sin(beta)
+    if abs(sin_b)<1e-12:
+        t=tuple((1.0-s)*t1[k]+s*t2[k] for k in range(3))
+        norm=math.sqrt(sum(v*v for v in t)) or 1.0
+        t=tuple(v/norm for v in t)
+    else:
+        w1=math.sin((1.0-s)*beta)/sin_b
+        w2=math.sin(s*beta)/sin_b
+        t=tuple(w1*t1[k]+w2*t2[k] for k in range(3))
+    cos_inc=max(-1.0, min(1.0, t[2]))
+    return math.degrees(math.acos(cos_inc))
+
+
+def survey_inclination(survey_df, md):
+    mds, incs, azis=_survey_arrays(survey_df)
+    return survey_inclination_arrays(mds, incs, azis, md)
+
+
+def component_family(name):
+    """Classify a component for the three-box schematic (DP / HWDP / remaining BHA)."""
+    n=" ".join(str(name).lower().replace("_"," ").replace("-"," ").split())
+    compact=n.replace(" ","")
+    if "hwdp" in compact or "heavyweight" in compact or "heavy weight" in n:
+        return "hwdp"
+    tokens=n.split()
+    if compact in {"dp","drillpipe"} or n in {"drill pipe","drillpipe"} or n.startswith("drill pipe") or ("dp" in tokens and "hwdp" not in compact):
+        return "dp"
+    return "other"
+
+
+_BHA_GROUPS=[
+    ("tj", ["internal tool joint id","tool joint id","tooljoint id","tj id","itj id","itj"]),
+    ("joint", ["average joint length","avg joint length","joint length"]),
+    ("fixed", ["fixed pressure drop","fixed pressure loss","fixed dp","pressure drop","tool pressure loss"]),
+    ("component", ["bha component","component","description","name","type","item"]),
+    ("length", ["component length","length","len"]),
+    ("od", ["outside diameter","outer diameter","body od","od"]),
+    ("id", ["inside diameter","inner diameter","body id","id"]),
+]
+
+
+def bha_template_bytes():
+    """Complex-BHA workbook: example components from the bit upward, plus a Notes sheet."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    wb=Workbook()
+    ws=wb.active; ws.title="BHA"
+    headers=["Component","Length (m)","OD (in)","ID (in)","Tool Joint ID (in)","Avg Joint Length (m)","Fixed Pressure Drop (psi)"]
+    # Bottom / bit side first, surface DP last. DP length is Auto so it fills to TD.
+    example=[
+        ("Mud Motor", 9.6, 8.000, 2.500, None, None, 0),
+        ("Stabilizer", 1.8, 12.125, 2.750, None, None, None),
+        ("MWD", 9.2, 6.750, 2.813, None, None, None),
+        ("NMDC", 9.5, 6.500, 2.250, None, None, None),
+        ("DC", 150, 8.000, 2.750, None, None, None),
+        ("HWDP", 270, 5.000, 3.000, 3.063, 9.144, None),
+        ("DP", "Auto", 5.000, 4.276, 3.500, 9.144, None),
+    ]
+    header_fill=PatternFill("solid", fgColor="1F4E79")
+    auto_fill=PatternFill("solid", fgColor="FFF2CC")
+    thin=Border(
+        left=Side(style="thin", color="D9E2F3"), right=Side(style="thin", color="D9E2F3"),
+        top=Side(style="thin", color="D9E2F3"), bottom=Side(style="thin", color="D9E2F3"))
+    for col, text in enumerate(headers, start=1):
+        cell=ws.cell(1, col, text)
+        cell.font=Font(bold=True, color="FFFFFF", name="Calibri", size=11)
+        cell.fill=header_fill
+        cell.alignment=Alignment(horizontal="center", wrap_text=True)
+    for r, row in enumerate(example, start=2):
+        for c, val in enumerate(row, start=1):
+            cell=ws.cell(r, c, val if val is not None else None)
+            cell.font=Font(name="Calibri", size=11)
+            cell.border=thin
+            cell.alignment=Alignment(horizontal="center")
+            if c==1:
+                cell.alignment=Alignment(horizontal="left")
+            elif c in (3,4,5) and isinstance(val,(int,float)):
+                cell.number_format="0.000"
+            elif c in (2,6) and isinstance(val,(int,float)):
+                cell.number_format="0.000"
+            elif c==7 and isinstance(val,(int,float)):
+                cell.number_format="0.0"
+            if r==len(example)+1 and c==2:
+                cell.fill=auto_fill
+                cell.font=Font(name="Calibri", size=11, bold=True)
+    widths=[22,14,12,12,20,22,28]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width=w
+    ws.row_dimensions[1].height=32
+    ws.freeze_panes="A2"
+    ws.auto_filter.ref=f"A1:G{1+len(example)}"
+    notes=wb.create_sheet("Notes")
+    notes_lines=[
+        "Complex BHA template",
+        "List every component from the BIT (first data row) up to SURFACE (last data row). Do not include the bit — bit pressure is calculated from Bit TFA in the tool.",
+        "Required columns: Component, Length (m), OD (in), ID (in).",
+        "Length (m): enter a number. On the TOP row only (the last row, normally DP), Length may be blank or Auto. Auto fills the remaining length so the string reaches TD.",
+        "If every length is explicit and the total is shorter than TD, the top component is extended to TD and a warning is shown. If the total is longer than TD, the file is rejected.",
+        "OD (in) must be smaller than both the previous-casing ID and the open-hole size. ID (in) must be smaller than OD.",
+        "Optional Tool Joint ID (in) and Avg Joint Length (m): internal tool-joint loss is calculated only when BOTH values are provided for that component.",
+        "Optional Fixed Pressure Drop (psi): a constant tool loss (mud motor, MWD, and similar). These values are summed into a separate BHA Fixed Pressure Drop line.",
+        "Section 5 Mud Motor Pressure Loss is additional. It is not replaced by a Mud Motor row in this sheet. If the motor loss is entered here as a fixed pressure drop, set Section 5 to 0 so it is not counted twice. If both are filled, they are added together.",
+        "The tool calculates Power Law pipe pressure loss and annular pressure loss for each component on its measured-depth interval, and it moves the whole stack with bit depth for hole cleaning.",
+    ]
+    notes["A1"]="Instructions"
+    notes["A1"].font=Font(bold=True, size=14, color="1F4E79", name="Calibri")
+    for i, line in enumerate(notes_lines, start=3):
+        cell=notes.cell(i, 1, line)
+        cell.font=Font(bold=(i==3), name="Calibri", size=11)
+        cell.alignment=Alignment(wrap_text=True, vertical="top")
+    notes.column_dimensions["A"].width=140
+    notes.row_dimensions[3].height=22
+    bio=io.BytesIO(); wb.save(bio); return bio.getvalue()
+
+
+def parse_bha_excel(source, td, open_hole=None, casing_id=None):
+    """Parse a complex BHA workbook.
+
+    Excel order is bit-side (first row) to surface (last row). The returned
+    component list is surface-to-bit, with the top length resolved against TD.
+    Each component dict has name, length, od, id, tj_id, joint_length, fixed_dp.
+    Returns (components or None, errors, warnings, notes).
+    """
+    errors=[]; warnings=[]; notes=[]
+    if td is None or not math.isfinite(float(td)) or float(td)<=0:
+        return None, ["Total depth is required before a complex BHA can be checked against the well."], warnings, notes
+    td=float(td)
+    try:
+        xl=_load_excel(source)
+    except Exception as exc:
+        return None, [f"Could not read the BHA workbook ({exc}). Save the file as .xlsx or .xls and try again."], warnings, notes
+    table=mapping=None; header_i=0
+    for sheet in _sheet_names_prefer(xl, ("bha","drillstring","drill string","components")):
+        table, mapping, header_i=_table_from_sheet(xl, sheet, ("component","length","od","id"), _BHA_GROUPS)
+        if table is not None:
+            break
+    if table is None:
+        return None, ["The BHA sheet must contain Component, Length (m), OD (in), and ID (in) columns."], warnings, notes
+    parsed=[]
+    excel_row0=header_i+2
+    for offset in range(len(table)):
+        rec=table.iloc[offset]
+        raw_name=rec[mapping["component"]]
+        raw_len=rec[mapping["length"]]
+        raw_od=rec[mapping["od"]]
+        raw_id=rec[mapping["id"]]
+        raw_tj=rec[mapping["tj"]] if "tj" in mapping else None
+        raw_joint=rec[mapping["joint"]] if "joint" in mapping else None
+        raw_fixed=rec[mapping["fixed"]] if "fixed" in mapping else None
+        blank_name=_is_auto(raw_name) or (isinstance(raw_name,str) and raw_name.strip()=="")
+        if blank_name and _is_auto(raw_len) and _is_auto(raw_od) and _is_auto(raw_id):
+            continue
+        excel_row=excel_row0+offset
+        name="" if raw_name is None else str(raw_name).strip()
+        if name=="" or name.lower() in {"nan","none"}:
+            errors.append(f"Row {excel_row}: Component name is required.")
+            continue
+        auto=_is_auto(raw_len)
+        length=None
+        if not auto:
+            try:
+                length=_as_float(raw_len)
+            except (TypeError, ValueError):
+                errors.append(f"Row {excel_row} ({name}): Length must be a number or Auto.")
+                continue
+            if length is None or not math.isfinite(length) or length<=0:
+                errors.append(f"Row {excel_row} ({name}): Length must be greater than 0 m, or Auto on the top row.")
+                continue
+        try:
+            od=_as_float(raw_od); id_=_as_float(raw_id)
+        except (TypeError, ValueError):
+            errors.append(f"Row {excel_row} ({name}): OD and ID must be numeric.")
+            continue
+        if od is None or id_ is None or not math.isfinite(od) or not math.isfinite(id_):
+            errors.append(f"Row {excel_row} ({name}): OD and ID are required.")
+            continue
+        if od<=0 or id_<=0:
+            errors.append(f"Row {excel_row} ({name}): OD and ID must be greater than 0.")
+            continue
+        if id_>=od-1e-9:
+            errors.append(f"Row {excel_row} ({name}): ID ({id_:.3f} in) must be smaller than OD ({od:.3f} in).")
+        if open_hole is not None and od>=float(open_hole)-1e-9:
+            errors.append(f"Row {excel_row} ({name}): OD ({od:.3f} in) must be smaller than the open-hole size ({float(open_hole):.3f} in).")
+        if casing_id is not None and od>=float(casing_id)-1e-9:
+            errors.append(f"Row {excel_row} ({name}): OD ({od:.3f} in) must be smaller than the previous casing ID ({float(casing_id):.3f} in), because the BHA is pulled through casing as bit depth changes.")
+        tj_id=None; joint=None
+        try:
+            if not _is_auto(raw_tj):
+                tj_id=_as_float(raw_tj)
+            if not _is_auto(raw_joint):
+                joint=_as_float(raw_joint)
+        except (TypeError, ValueError):
+            errors.append(f"Row {excel_row} ({name}): Tool Joint ID and Avg Joint Length must be numeric when provided.")
+            continue
+        if (tj_id is None) ^ (joint is None):
+            warnings.append(f"{name}: tool-joint loss was skipped because both Tool Joint ID and Avg Joint Length are required.")
+            tj_id=None; joint=None
+        if tj_id is not None and (not math.isfinite(tj_id) or tj_id<=0 or not math.isfinite(joint) or joint<=0):
+            errors.append(f"Row {excel_row} ({name}): Tool Joint ID and Avg Joint Length must be greater than 0 when provided.")
+            tj_id=None; joint=None
+        fixed=0.0
+        if not _is_auto(raw_fixed):
+            try:
+                fixed_val=_as_float(raw_fixed)
+            except (TypeError, ValueError):
+                errors.append(f"Row {excel_row} ({name}): Fixed Pressure Drop must be numeric.")
+                continue
+            if fixed_val is None:
+                fixed=0.0
+            elif not math.isfinite(fixed_val) or fixed_val<0:
+                errors.append(f"Row {excel_row} ({name}): Fixed Pressure Drop cannot be negative.")
+                continue
+            else:
+                fixed=float(fixed_val)
+        parsed.append({"name":name,"length":None if auto else float(length),"od":float(od),"id":float(id_),"tj_id":None if tj_id is None else float(tj_id),"joint_length":None if joint is None else float(joint),"fixed_dp":float(fixed),"auto":auto,"row":excel_row})
+    if not parsed and not errors:
+        errors.append("The BHA sheet has no component rows.")
+    if errors:
+        return None, errors, warnings, notes
+    auto_rows=[c for c in parsed if c["auto"]]
+    if len(auto_rows)>1:
+        return None, ["Only one component can have a blank or Auto length, and it must be the top (last) row."], warnings, notes
+    if len(auto_rows)==1 and not parsed[-1]["auto"]:
+        return None, [f"Auto length is only allowed on the top row (last Excel row). {auto_rows[0]['name']} is not the surface component."], warnings, notes
+    explicit=sum(c["length"] for c in parsed if not c["auto"])
+    if parsed[-1]["auto"]:
+        fill=td-explicit
+        if fill<-1e-6:
+            return None, [f"BHA length below the Auto row is {explicit:.2f} m, which already exceeds TD ({td:.2f} m). Shorten the components or increase TD."], warnings, notes
+        fill=max(0.0, fill)
+        parsed[-1]["length"]=fill
+        if fill<=1e-9:
+            warnings.append(f"Top component {parsed[-1]['name']} length is 0 m because the other components already equal TD ({td:.2f} m).")
+        else:
+            notes.append(f"Top component {parsed[-1]['name']} length was auto-filled to {fill:.2f} m so the string reaches TD ({td:.2f} m).")
+    else:
+        gap=td-explicit
+        if gap<-0.01:
+            return None, [f"Total BHA length ({explicit:.2f} m) exceeds TD ({td:.2f} m) by {-gap:.2f} m. Shorten the string or increase TD."], warnings, notes
+        if gap>0.01:
+            parsed[-1]["length"]=float(parsed[-1]["length"])+gap
+            warnings.append(
+                f"Total BHA length was {explicit:.2f} m, {gap:.2f} m shorter than TD ({td:.2f} m). "
+                f"The top component {parsed[-1]['name']} was extended to {parsed[-1]['length']:.2f} m so the string reaches surface."
+            )
+        elif abs(gap)>1e-9:
+            parsed[-1]["length"]=float(parsed[-1]["length"])+gap
+    for comp in parsed:
+        comp.pop("auto", None)
+        comp.pop("row", None)
+        comp["length"]=float(comp["length"])
+    # Excel is bit -> surface. Hydraulics and the preview walk surface -> bit.
+    surface_to_bit=list(reversed(parsed))
+    return surface_to_bit, [], warnings, notes
+
+
+def bha_preview_frame(components):
+    """Surface-to-bit table with measured-depth intervals."""
+    rows=[]; depth=0.0
+    for comp in components:
+        length=float(comp["length"])
+        rows.append({
+            "Component":comp["name"],
+            "MD From (m)":depth,
+            "MD To (m)":depth+length,
+            "Length (m)":length,
+            "OD (in)":comp["od"],
+            "ID (in)":comp["id"],
+            "Tool Joint ID (in)":comp.get("tj_id"),
+            "Avg Joint Length (m)":comp.get("joint_length"),
+            "Fixed Pressure Drop (psi)":comp.get("fixed_dp") or 0.0,
+        })
+        depth+=length
+    return pd.DataFrame(rows)
+
+
+def bha_ranges_at_bit_depth(bit_depth, components):
+    """Place the surface-to-bit design in the hole, keeping the bottom of the string on the bit."""
+    remaining=float(bit_depth)
+    cursor=float(bit_depth)
+    collected=[]
+    for comp in reversed(components):
+        if remaining<=1e-12:
+            break
+        length=min(float(comp["length"]), remaining)
+        if length<=1e-12:
+            continue
+        top=cursor-length
+        item=dict(comp)
+        item["start"]=top
+        item["end"]=cursor
+        item["length_in_hole"]=length
+        collected.append(item)
+        cursor=top
+        remaining-=length
+    collected.reverse()
+    return collected
+
+
+def component_at_md(md, bit_depth, components):
+    ranges=bha_ranges_at_bit_depth(bit_depth, components)
+    for comp in ranges:
+        start,end=comp["start"],comp["end"]
+        if start<=md<end or (abs(md-end)<1e-9 and end>=float(bit_depth)-1e-9):
+            return comp["name"], comp["od"]
+    for comp in reversed(ranges):
+        if comp["end"]>comp["start"] and md<=comp["end"]+1e-9:
+            return comp["name"], comp["od"]
+    if ranges:
+        return ranges[-1]["name"], ranges[-1]["od"]
+    return "—", 0.0
+
+
+def _legacy_bha_dimensions(components, td):
+    """DP / HWDP / remaining-BHA lengths and representative diameters for the schematic and PDF fallbacks."""
+    buckets={"dp":[],"hwdp":[],"other":[]}
+    for comp in components:
+        buckets[component_family(comp["name"])].append(comp)
+    def _sum(group):
+        return float(sum(c["length"] for c in group))
+    def _first(group, field, default):
+        for comp in group:
+            val=comp.get(field)
+            if val not in (None, ""):
+                return float(val)
+        return float(default)
+    dp_len=_sum(buckets["dp"]); hwdp_len=_sum(buckets["hwdp"]); other_len=_sum(buckets["other"])
+    # Anything that is not DP or HWDP is drawn in the bottom schematic box.
+    if abs((dp_len+hwdp_len+other_len)-float(td))>0.05 and buckets["other"]:
+        other_len=max(0.0, float(td)-dp_len-hwdp_len)
+    return {
+        "dp_len":dp_len, "hwdp_len":hwdp_len, "dc_len":other_len,
+        "dp_id":_first(buckets["dp"], "id", 4.276), "dp_od":_first(buckets["dp"], "od", 5.0),
+        "dp_tj_id":_first(buckets["dp"], "tj_id", 0.0), "avg_joint_length":_first(buckets["dp"], "joint_length", 0.0) or _first(buckets["hwdp"], "joint_length", 9.144),
+        "hwdp_id":_first(buckets["hwdp"], "id", 3.0), "hwdp_od":_first(buckets["hwdp"], "od", 5.0), "hwdp_tj_id":_first(buckets["hwdp"], "tj_id", 0.0),
+        "dc_id":_first(buckets["other"], "id", 2.75), "dc_od":_first(buckets["other"], "od", 8.0),
+    }
+
+
+def _string_annulus_losses(Q, mw, n, k, components, pc, casing_id, oh):
+    """Power Law pipe + optional tool-joint loss, and annular loss split at the casing shoe."""
+    prows=[]; component_totals={}; ptotal=0.0; tj_loss=0.0; fixed_bha_dp=0.0
+    for comp in components:
+        fixed_bha_dp+=float(comp.get("fixed_dp") or 0.0)
+        length=float(comp["length"])
+        if length<=0:
+            continue
+        vals=pipe(Q, mw, length, comp["id"], n, k)
+        tj=None
+        if comp.get("tj_id") and comp.get("joint_length"):
+            tj=tool_joint_loss(Q, mw, comp["id"], comp["tj_id"], n, k, comp["joint_length"], length)
+            tj_loss+=tj[0]
+        body=vals[0]
+        component_totals[comp["name"]]=component_totals.get(comp["name"], 0.0)+body+(tj[0] if tj else 0.0)
+        ptotal+=body+(tj[0] if tj else 0.0)
+        prows.append([f"{comp['name']} Body", length, comp["id"], vals[1], vals[2], vals[4], vals[3], body])
+        if tj:
+            prows.append([f"{comp['name']} Internal Tool Joint (ITJ)", tj[4], comp["tj_id"], tj[1], tj[2], tj[6], tj[3], tj[0]])
+    arows=[]; atotal=0.0; ann_map={}; depth=0.0
+    for comp in components:
+        length=float(comp["length"]); od=float(comp["od"]); name=comp["name"]
+        start,end=depth, depth+length; depth=end
+        if length<=0:
+            continue
+        if start<pc:
+            stop=min(end, pc)
+            if stop>start:
+                vals=ann(Q, mw, stop-start, casing_id, od, n, k)
+                atotal+=vals[0]; ann_map[name]=ann_map.get(name,0.0)+vals[0]
+                arows.append([name, start, stop, stop-start, casing_id, od, "Casing", vals[1], vals[2], vals[4], vals[3], vals[0]])
+        if end>pc:
+            begin=max(start, pc)
+            if end>begin:
+                vals=ann(Q, mw, end-begin, oh, od, n, k)
+                atotal+=vals[0]; ann_map[name]=ann_map.get(name,0.0)+vals[0]
+                arows.append([name, begin, end, end-begin, oh, od, "Open Hole", vals[1], vals[2], vals[4], vals[3], vals[0]])
+    return prows, component_totals, ptotal, tj_loss, fixed_bha_dp, arows, atotal, ann_map
+
+
+def _contributor_pies(component_totals, ann_map):
+    drill_labels=[]; drill_values=[]
+    for name, value in component_totals.items():
+        if value>1e-9:
+            drill_labels.append(name); drill_values.append(value)
+    if not drill_labels:
+        drill_labels, drill_values=["String"], [0.0]
+    ann_labels=[name for name, value in ann_map.items() if value>1e-9]
+    ann_values=[ann_map[name] for name in ann_labels]
+    if not ann_labels:
+        ann_labels, ann_values=["Annulus"], [0.0]
+    return drill_labels, drill_values, ann_labels, ann_values
+
+
+def _pressure_summary_frame(surface, motor, fixed_bha_dp, string_total, bit_dp, annulus_total, complex_bha):
+    total=surface+motor+fixed_bha_dp+string_total+bit_dp+annulus_total
+    if complex_bha:
+        rows=[
+            ["Surface Line", surface],
+            ["Mud Motor", motor],
+            ["BHA Fixed Pressure Drop", fixed_bha_dp],
+            ["String (BHA components)", string_total],
+            ["Bit", bit_dp],
+            ["Annulus (BHA components)", annulus_total],
+            ["Total Pressure Loss", total],
+        ]
+    else:
+        rows=[
+            ["Surface Line", surface],
+            ["Mud Motor", motor],
+            ["String (DP + HWDP + DC)", string_total],
+            ["Bit", bit_dp],
+            ["Annulus (DP + HWDP + DC)", annulus_total],
+            ["Total Pressure Loss", total],
+        ]
+    pressure_df=pd.DataFrame(rows, columns=["Section","Delta P (psi)"])
+    pressure_df["% of Total"]=pressure_df["Delta P (psi)"]/total*100 if total else 0.0
+    return pressure_df, total
+
+
+def pressure_curve_bha(flow_values, mw, n, k, components, pc, casing, oh, tfa, surface, motor):
+    """Total pressure loss versus flow for an arbitrary surface-to-bit component list."""
+    rows=[]
+    casing_id=casing["id"] if isinstance(casing, dict) else casing
+    for q in flow_values:
+        _, _, ptotal, _, fixed_bha_dp, _, atotal, _=_string_annulus_losses(q, mw, n, k, components, pc, casing_id, oh)
+        bdp=bit(q, mw, tfa)[0]
+        rows.append([q, surface+motor+fixed_bha_dp+ptotal+bdp+atotal])
+    return pd.DataFrame(rows, columns=["Flow Rate (gpm)","Pressure Loss (psi)"])
+
+
+def build_dynamic_hc_segments_bha(bit_depth, pc, td, components, casing_id, oh, inc_fn):
+    """Cuttings-path segments for a moving arbitrary BHA, with the same 30 m stations as the simple string."""
+    bit_depth=min(float(bit_depth), float(td))
+    if bit_depth<=0:
+        return []
+    ranges=bha_ranges_at_bit_depth(bit_depth, components)
+    boundaries={0.0, bit_depth}
+    if 0.0<pc<bit_depth:
+        boundaries.add(float(pc))
+    for comp in ranges:
+        if 0.0<comp["start"]<bit_depth:
+            boundaries.add(float(comp["start"]))
+        if 0.0<comp["end"]<bit_depth:
+            boundaries.add(float(comp["end"]))
+    x=30.0
+    while x<bit_depth-1e-9:
+        boundaries.add(x)
+        x+=30.0
+    ordered=sorted(boundaries)
+    rows=[]
+    for start, end in zip(ordered[:-1], ordered[1:]):
+        if end-start<=1e-9:
+            continue
+        mid=0.5*(start+end)
+        section="Casing" if mid<pc else "Open Hole"
+        hole=casing_id if section=="Casing" else oh
+        name, pod=component_at_md(mid, bit_depth, components)
+        rows.append({
+            "From MD (m)":start,
+            "To MD (m)":end,
+            "Mid MD (m)":mid,
+            "Section":section,
+            "Drillstring Component":name,
+            "Hole Size (in)":hole,
+            "Pipe OD (in)":pod,
+            "Inclination (deg)":float(inc_fn(mid)),
+        })
+    return rows
+
+
 def pressure_curve(flow_values,params):
     mw,n,k,dp_len,dp_id,dp_tj_id,avg_joint_length,hwdp_len,hwdp_id,hwdp_tj_id,dc_len,dc_id,pc,casing,oh,dp_od,hwdp_od,dc_od,tfa,surface,motor=params; rows=[]
     for q in flow_values:
@@ -469,14 +1288,15 @@ def dynamic_component_at(md, bit_depth, dp_len, hwdp_len, dc_len, dp_od, hwdp_od
 
 
 def build_dynamic_hc_segments(bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
-                              casing_id, oh, dp_od, hwdp_od, dc_od):
+                              casing_id, oh, dp_od, hwdp_od, dc_od, inc_fn=None, bha_resolved=None):
     """Split the complete cuttings path (surface -> bit) at all geometry changes.
 
-    Every active wellbore section is retained, including casing.  The moving
-    DP/HWDP/DC positions are recalculated for each bit depth, and the path is
-    further divided into 30 m engineering intervals so inclination can vary
-    through the build section.
+    inc_fn and bha_resolved are optional. When both are omitted the J-type
+    inclination and the DP/HWDP/DC string are unchanged.
     """
+    if bha_resolved is not None:
+        fn=inc_fn if inc_fn is not None else (lambda md: local_inclination(md, kop, eob, inc))
+        return build_dynamic_hc_segments_bha(bit_depth, pc, td, bha_resolved, casing_id, oh, fn)
     bit_depth = min(float(bit_depth), float(td))
     if bit_depth <= 0:
         return []
@@ -503,7 +1323,7 @@ def build_dynamic_hc_segments(bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len
         section = "Casing" if mid < pc else "Open Hole"
         hole = casing_id if section == "Casing" else oh
         comp, pod = dynamic_component_at(mid, bit_depth, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od)
-        inc_mid = local_inclination(mid, kop, eob, inc)
+        inc_mid = local_inclination(mid, kop, eob, inc) if inc_fn is None else float(inc_fn(mid))
         rows.append({
             "From MD (m)": a,
             "To MD (m)": z,
@@ -568,45 +1388,86 @@ def segment_max_rop(Q, mw, hole, pod, n, k, cutting_size, cutting_sg, inclinatio
 
 
 def calculate(p):
-    td,pc,kop,eob,inc,casing,oh,dc_len,dc_id,dc_od,hwdp_len,hwdp_id,hwdp_od,hwdp_tj_id,dp_id,dp_od,dp_tj_id,avg_joint_length,mw,r600,r300,Q,tfa,surface,motor,rop,cutting_size,cutting_sg=[p[k] for k in p]
-    n,k=pl(r600,r300); pv=r600-r300; yp=2*r300-r600; dp_len=max(td-dc_len-hwdp_len,0)
-    traj=trajectory(td,kop,eob,inc)
-    prows=[]; ptotal=0
-    component_totals={"Drill Pipe":0.0,"HWDP":0.0,"Drill Collar":0.0}
-    component_tj={"Drill Pipe":None,"HWDP":None}
-    components=[("Drill Pipe",dp_len,dp_id,dp_tj_id,True),("HWDP",hwdp_len,hwdp_id,hwdp_tj_id,True),("Drill Collar",dc_len,dc_id,None,False)]
-    for name,L,ID,TJID,has_tj in components:
-        if L:
-            vals=pipe(Q,mw,L,ID,n,k)
-            tj=tool_joint_loss(Q,mw,ID,TJID,n,k,avg_joint_length,L) if has_tj else None
-            component_totals[name]=vals[0]+(tj[0] if tj else 0.0)
-            component_tj[name]=tj
-            ptotal+=component_totals[name]
-            prows.append([f"{name} Body",L,ID,vals[1],vals[2],vals[4],vals[3],vals[0]])
-            if tj:
-                prows.append([f"{name} Internal Tool Joint (ITJ)",tj[4],TJID,tj[1],tj[2],tj[6],tj[3],tj[0]])
-    arows=[]; atotal=0; depth=0
-    for name,L,OD in [("Drill Pipe",dp_len,dp_od),("HWDP",hwdp_len,hwdp_od),("Drill Collar",dc_len,dc_od)]:
-        s,e=depth,depth+L; depth=e
-        if s<pc:
-            b=min(e,pc)
-            if b>s:
-                vals=ann(Q,mw,b-s,casing["id"],OD,n,k); atotal+=vals[0]; arows.append([name,s,b,b-s,casing["id"],OD,"Casing",vals[1],vals[2],vals[4],vals[3],vals[0]])
-        if e>pc:
-            a=max(s,pc)
-            if e>a:
-                vals=ann(Q,mw,e-a,oh,OD,n,k); atotal+=vals[0]; arows.append([name,a,e,e-a,oh,OD,"Open Hole",vals[1],vals[2],vals[4],vals[3],vals[0]])
-    bdp,_=bit(Q,mw,tfa); equipment=surface+motor; string_total=ptotal+bdp; total=equipment+string_total+atotal
-    tj_loss=sum((component_tj[name][0] for name in component_tj if component_tj[name]),0.0)
-    # Pressure-loss summary with Bit separated from drillstring body.
-    string_body_total=ptotal
-    pressure_df=pd.DataFrame([["Surface Line",surface],["Mud Motor",motor],["String (DP + HWDP + DC)",string_body_total],["Bit",bdp],["Annulus (DP + HWDP + DC)",atotal],["Total Pressure Loss",total]],columns=["Section","Delta P (psi)"]); pressure_df["% of Total"]=pressure_df["Delta P (psi)"]/total*100
-    # Match WellPlan Page 7 contributor grouping: string by BHA component, annulus by BHA component.
-    drill_labels=["Drill Pipe","HWDP","Drill Collar"]
-    drill_values=[component_totals["Drill Pipe"],component_totals["HWDP"],component_totals["Drill Collar"]]
-    ann_map={comp:0. for comp in ["Drill Pipe","HWDP","Drill Collar"]}
-    for rr in arows: ann_map[rr[0]]+=rr[11]
-    ann_labels=[x for x,v in ann_map.items() if v>0]; ann_values=[ann_map[x] for x in ann_labels]
+    td=p["td"]; pc=p["pc"]; kop=p["kop"]; eob=p["eob"]; inc=p["inc"]
+    casing=p["casing"]; oh=p["oh"]
+    dc_len=p["dc_len"]; dc_id=p["dc_id"]; dc_od=p["dc_od"]
+    hwdp_len=p["hwdp_len"]; hwdp_id=p["hwdp_id"]; hwdp_od=p["hwdp_od"]; hwdp_tj_id=p["hwdp_tj_id"]
+    dp_id=p["dp_id"]; dp_od=p["dp_od"]; dp_tj_id=p["dp_tj_id"]; avg_joint_length=p["avg_joint_length"]
+    mw=p["mw"]; r600=p["r600"]; r300=p["r300"]; Q=p["Q"]; tfa=p["tfa"]
+    surface=p["surface"]; motor=p["motor"]; rop=p["rop"]; cutting_size=p["cutting_size"]; cutting_sg=p["cutting_sg"]
+    survey_df=p.get("survey_df"); bha_resolved=p.get("bha_components"); bha_components=bha_resolved
+    geom_mode=p.get("geom_mode", "survey" if survey_df is not None else "jtype")
+    bha_mode=p.get("bha_mode", "complex" if bha_resolved else "simple")
+    n,k=pl(r600,r300); pv=r600-r300; yp=2*r300-r600
+    inc_fn=None
+    if survey_df is not None:
+        traj=min_curvature_trajectory(survey_df)
+        tvd_td=float(traj["TVD (m)"].iloc[-1])
+        _mds,_incs,_azis=_survey_arrays(survey_df)
+        def inc_fn(md, mds=_mds, incs=_incs, azis=_azis):
+            return survey_inclination_arrays(mds, incs, azis, md)
+        inc=float(max(_incs))
+        vs_azimuth_deg=float(traj.attrs.get("vs_azimuth_deg", 0.0))
+    else:
+        traj=trajectory(td,kop,eob,inc)
+        tvd_td=float(traj["TVD (m)"].iloc[-1])
+        vs_azimuth_deg=None
+    if bha_resolved is None:
+        dp_len=max(td-dc_len-hwdp_len,0)
+        fixed_bha_dp=0.0
+        bha_table=None
+        prows=[]; ptotal=0
+        component_totals={"Drill Pipe":0.0,"HWDP":0.0,"Drill Collar":0.0}
+        component_tj={"Drill Pipe":None,"HWDP":None}
+        components=[("Drill Pipe",dp_len,dp_id,dp_tj_id,True),("HWDP",hwdp_len,hwdp_id,hwdp_tj_id,True),("Drill Collar",dc_len,dc_id,None,False)]
+        for name,L,ID,TJID,has_tj in components:
+            if L:
+                vals=pipe(Q,mw,L,ID,n,k)
+                tj=tool_joint_loss(Q,mw,ID,TJID,n,k,avg_joint_length,L) if has_tj else None
+                component_totals[name]=vals[0]+(tj[0] if tj else 0.0)
+                component_tj[name]=tj
+                ptotal+=component_totals[name]
+                prows.append([f"{name} Body",L,ID,vals[1],vals[2],vals[4],vals[3],vals[0]])
+                if tj:
+                    prows.append([f"{name} Internal Tool Joint (ITJ)",tj[4],TJID,tj[1],tj[2],tj[6],tj[3],tj[0]])
+        arows=[]; atotal=0; depth=0
+        for name,L,OD in [("Drill Pipe",dp_len,dp_od),("HWDP",hwdp_len,hwdp_od),("Drill Collar",dc_len,dc_od)]:
+            s,e=depth,depth+L; depth=e
+            if s<pc:
+                b=min(e,pc)
+                if b>s:
+                    vals=ann(Q,mw,b-s,casing["id"],OD,n,k); atotal+=vals[0]; arows.append([name,s,b,b-s,casing["id"],OD,"Casing",vals[1],vals[2],vals[4],vals[3],vals[0]])
+            if e>pc:
+                a=max(s,pc)
+                if e>a:
+                    vals=ann(Q,mw,e-a,oh,OD,n,k); atotal+=vals[0]; arows.append([name,a,e,e-a,oh,OD,"Open Hole",vals[1],vals[2],vals[4],vals[3],vals[0]])
+        bdp,_=bit(Q,mw,tfa); equipment=surface+motor; string_total=ptotal+bdp; total=equipment+string_total+atotal
+        tj_loss=sum((component_tj[name][0] for name in component_tj if component_tj[name]),0.0)
+        # Pressure-loss summary with Bit separated from drillstring body.
+        string_body_total=ptotal
+        pressure_df=pd.DataFrame([["Surface Line",surface],["Mud Motor",motor],["String (DP + HWDP + DC)",string_body_total],["Bit",bdp],["Annulus (DP + HWDP + DC)",atotal],["Total Pressure Loss",total]],columns=["Section","Delta P (psi)"]); pressure_df["% of Total"]=pressure_df["Delta P (psi)"]/total*100
+        # Match WellPlan Page 7 contributor grouping: string by BHA component, annulus by BHA component.
+        drill_labels=["Drill Pipe","HWDP","Drill Collar"]
+        drill_values=[component_totals["Drill Pipe"],component_totals["HWDP"],component_totals["Drill Collar"]]
+        ann_map={comp:0. for comp in ["Drill Pipe","HWDP","Drill Collar"]}
+        for rr in arows: ann_map[rr[0]]+=rr[11]
+        ann_labels=[x for x,v in ann_map.items() if v>0]; ann_values=[ann_map[x] for x in ann_labels]
+    else:
+        legacy=_legacy_bha_dimensions(bha_resolved, td)
+        dp_len=legacy["dp_len"]; hwdp_len=legacy["hwdp_len"]; dc_len=legacy["dc_len"]
+        dp_id=legacy["dp_id"]; dp_od=legacy["dp_od"]; dp_tj_id=legacy["dp_tj_id"]
+        hwdp_id=legacy["hwdp_id"]; hwdp_od=legacy["hwdp_od"]; hwdp_tj_id=legacy["hwdp_tj_id"]
+        dc_id=legacy["dc_id"]; dc_od=legacy["dc_od"]; avg_joint_length=legacy["avg_joint_length"]
+        bha_table=bha_preview_frame(bha_resolved)
+        prows, component_totals, ptotal, tj_loss, fixed_bha_dp, arows, atotal, ann_map=_string_annulus_losses(
+            Q, mw, n, k, bha_resolved, pc, casing["id"], oh)
+        bdp,_=bit(Q,mw,tfa)
+        string_body_total=ptotal
+        pressure_df, total=_pressure_summary_frame(surface, motor, fixed_bha_dp, ptotal, bdp, atotal, True)
+        equipment=surface+motor+fixed_bha_dp
+        string_total=ptotal+bdp
+        drill_labels, drill_values, ann_labels, ann_values=_contributor_pies(component_totals, ann_map)
+        component_tj=None
     # ------------------------------------------------------------------
     # Hole cleaning: two complementary views
     #   1) Local 30 m interval at each bit depth (for HC diagnostics).
@@ -624,8 +1485,11 @@ def calculate(p):
         bd = float(bit_depth if bit_depth is not None else mid)
         section = "Casing" if mid < pc else "Open Hole"
         hole = casing["id"] if section == "Casing" else oh
-        comp, pod = dynamic_component_at(mid, bd, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od)
-        inc_mid = local_inclination(mid, kop, eob, inc)
+        if bha_resolved is None:
+            comp, pod = dynamic_component_at(mid, bd, dp_len, hwdp_len, dc_len, dp_od, hwdp_od, dc_od)
+        else:
+            comp, pod = component_at_md(mid, bd, bha_resolved)
+        inc_mid = local_inclination(mid, kop, eob, inc) if inc_fn is None else float(inc_fn(mid))
         return section, comp, hole, pod, inc_mid
 
     hc=[]
@@ -648,7 +1512,7 @@ def calculate(p):
     dynamic_segments_by_depth={
         float(bit_depth): build_dynamic_hc_segments(
             bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
-            casing["id"], oh, dp_od, hwdp_od, dc_od
+            casing["id"], oh, dp_od, hwdp_od, dc_od, inc_fn=inc_fn, bha_resolved=bha_resolved
         )
         for bit_depth in stations
     }
@@ -784,7 +1648,7 @@ def calculate(p):
         for fq in rop_flow_points:
             segments=build_dynamic_hc_segments(
                 bit_depth, pc, kop, eob, inc, td, dp_len, hwdp_len, dc_len,
-                casing["id"], oh, dp_od, hwdp_od, dc_od
+                casing["id"], oh, dp_od, hwdp_od, dc_od, inc_fn=inc_fn, bha_resolved=bha_resolved
             )
             seg_limits=[]; feasible=True
             for seg in segments:
@@ -1008,18 +1872,36 @@ def make_pdf(r,meta,schematic,pressure_curve_df):
         ("Prepared By",meta['prepared_by']),("Report Number",meta['report_number']),("Revision",meta['revision']),
         ("Assessment Type",meta['assessment_type']),("Report Date",meta['report_date']),("Well Name",meta['well_name']),
         ("Total Depth",f"{r['td']:,.0f} m"),("Previous Casing Depth",f"{r['pc']:,.0f} m"),
-        ("Final Inclination",f"{r.get('inc',0):,.1f}°"),("Flowrate",f"{r['Q']:,.0f} gpm"),("Total Pressure Loss",f"{r['pressure_df'].loc[r['pressure_df']['Section']=='Total Pressure Loss','Delta P (psi)'].iloc[0]:,.1f} psi"),("ROP",f"{r['rop']:,.1f} m/hr"),
+        ("Maximum Inclination" if r.get("geom_mode")=="survey" else "Final Inclination",f"{r.get('inc',0):,.1f}°"),("Flowrate",f"{r['Q']:,.0f} gpm"),("Total Pressure Loss",f"{r['pressure_df'].loc[r['pressure_df']['Section']=='Total Pressure Loss','Delta P (psi)'].iloc[0]:,.1f} psi"),("ROP",f"{r['rop']:,.1f} m/hr"),
         ("Maximum CC",f"{r['worst_cc']:,.2f} %"),("Minimum Transport Velocity",f"{r['worst_ct']:,.2f} ft/min"),
         ("Maximum Allowable ROP",f"{r['max_allowable_rop']:,.2f} m/hr"),("Minimum Flowrate",f"{r['minflow']['Minimum Flowrate (gpm)'].max():,.0f} gpm"),
         ("Limiting Criterion",r['limiting_criterion'])]
+    if r.get("geom_mode")=="survey":
+        summary_rows.insert(11, ("TVD at TD", f"{r.get('tvd_td', float('nan')):,.1f} m"))
     story.append(kv_table(summary_rows)); story.append(Spacer(1,4*mm))
     story.append(P("This report presents a preliminary hydraulic and hole-cleaning assessment based on the Power Law rheology model and the screening criteria implemented in the online tool. Results are intended for engineering screening and should be verified against detailed hydraulics software, field data, and applicable standards before operational use.",body))
 
     story += [P("1.1 Mud Data",h2),df_table(pd.DataFrame([[fmt(r['mw'],1),fmt(r['r600'],0),fmt(r['r300'],0),fmt(r['pv'],1),fmt(r['yp'],1),fmt(r['n'],3),fmt(r['k'],5)]],columns=["MW (ppg)","R600","R300","PV (cP)","YP (lb/100 ft²)","n","k"]),widths=[24*mm]*7,highlight_columns=["PV (cP)","YP (lb/100 ft²)","n","k"],highlight_bg="#d2d2d2")]
     story += [P("1.2 Hole Section",h2),df_table(pd.DataFrame([["Casing",f"0–{r['pc']:.0f} m",f"{r['pc']:.0f} m",f"ID {r['casing']['id']:.3f} in"],["Open Hole",f"{r['pc']:.0f}–{r['td']:.0f} m",f"{r['td']-r['pc']:.0f} m",f"{r['oh']:.3f} in"]],columns=["Section","Depth","Length","ID / Hole Diameter"]),widths=[30*mm,48*mm,35*mm,55*mm])]
-    dsrows=[["DP",fmt(r['dp_len'],0),f"0–{r['dp_len']:.0f}",fmt(r['dp_od'],3),fmt(r['dp_id'],3)],["HWDP",fmt(r['hwdp_len'],0),f"{r['dp_len']:.0f}–{r['dp_len']+r['hwdp_len']:.0f}",fmt(r['hwdp_od'],3),fmt(r['hwdp_id'],3)],["DC",fmt(r['dc_len'],0),f"{r['dp_len']+r['hwdp_len']:.0f}–{r['td']:.0f}",fmt(r['dc_od'],3),fmt(r['dc_id'],3)]]
-    story += [P("1.3 Drillstring Component",h2),df_table(pd.DataFrame(dsrows,columns=["Type","Length (m)","Depth (m)","OD (in)","ID (in)"]),widths=[25*mm,30*mm,52*mm,30*mm,30*mm]),P(f"Tool Joint inputs: DP ITJ ID {r['dp_tj_id']:.3f} in | HWDP ITJ ID {r['hwdp_tj_id']:.3f} in | Average Joint Length {r['avg_joint_length']:.3f} m",small)]
-    story += [P("1.4 Well Trajectory Summary",h2),df_table(r['traj'].round(2),widths=[24*mm,20*mm,19*mm,19*mm,24*mm,25*mm,25*mm,25*mm,22*mm]),PageBreak()]
+    if r.get("bha_mode")=="complex" and r.get("bha_table") is not None:
+        bha_show=r["bha_table"].copy()
+        for col in bha_show.columns:
+            if col!="Component":
+                bha_show[col]=bha_show[col].apply(lambda v: "" if pd.isna(v) else (f"{float(v):.3f}" if "in" in col or "Length" in col else f"{float(v):.2f}"))
+        story += [P("1.3 Drillstring Component",h2),df_table(bha_show),P("Components are listed from surface to bit. Tool-joint loss is calculated only when both Tool Joint ID and Average Joint Length are present. Fixed pressure drops are added to equipment loss and are not included in the pipe-friction total.",small)]
+    else:
+        dsrows=[["DP",fmt(r['dp_len'],0),f"0–{r['dp_len']:.0f}",fmt(r['dp_od'],3),fmt(r['dp_id'],3)],["HWDP",fmt(r['hwdp_len'],0),f"{r['dp_len']:.0f}–{r['dp_len']+r['hwdp_len']:.0f}",fmt(r['hwdp_od'],3),fmt(r['hwdp_id'],3)],["DC",fmt(r['dc_len'],0),f"{r['dp_len']+r['hwdp_len']:.0f}–{r['td']:.0f}",fmt(r['dc_od'],3),fmt(r['dc_id'],3)]]
+        story += [P("1.3 Drillstring Component",h2),df_table(pd.DataFrame(dsrows,columns=["Type","Length (m)","Depth (m)","OD (in)","ID (in)"]),widths=[25*mm,30*mm,52*mm,30*mm,30*mm]),P(f"Tool Joint inputs: DP ITJ ID {r['dp_tj_id']:.3f} in | HWDP ITJ ID {r['hwdp_tj_id']:.3f} in | Average Joint Length {r['avg_joint_length']:.3f} m",small)]
+    traj_show=r["traj"].round(2)
+    if traj_show.shape[1]==9:
+        traj_widths=[24*mm,20*mm,19*mm,19*mm,24*mm,25*mm,25*mm,25*mm,22*mm]
+    else:
+        avail=PAGE_W-2*margin_x
+        traj_widths=[avail/traj_show.shape[1]]*traj_show.shape[1]
+    story += [P("1.4 Well Trajectory Summary",h2),df_table(traj_show,widths=traj_widths)]
+    if r.get("geom_mode")=="survey":
+        story.append(P(f"Uploaded survey, minimum-curvature method. Vertical section uses the closure azimuth at TD ({r.get('vs_azimuth_deg', 0):.1f}°). TVD at TD is {r.get('tvd_td', float('nan')):,.1f} m.",small))
+    story.append(PageBreak())
 
     # 2. Methodology before Well Schematic, as requested.
     story += [P("2. Hydraulic & Hole Cleaning Methodology",h1)]
@@ -1036,16 +1918,28 @@ def make_pdf(r,meta,schematic,pressure_curve_df):
     ]
     for name,desc in methodology:
         story += [P(f"<b>{name}</b>",body),P(desc,body)]
+    if r.get("geom_mode")=="survey":
+        story += [P("<b>Uploaded well survey</b>",body),P("Measured depth, inclination, and azimuth come from the uploaded survey. The trajectory (TVD, north, east, dogleg severity, closure, and vertical section) is calculated with the minimum-curvature method. Local inclination for hole cleaning, including the inclination factor, is interpolated along each minimum-curvature arc instead of a J-type KOP/EOB build.",body)]
+    if r.get("bha_mode")=="complex":
+        story += [P("<b>Complex BHA</b>",body),P("Pipe and annular losses are calculated for each uploaded component on its measured-depth interval. Internal tool-joint loss is added only when that component has both a tool-joint ID and an average joint length. Fixed pressure drops are summed into a separate equipment line and are added to the Section 5 mud-motor loss; they are not double-counted inside the string friction total. For hole cleaning, the whole component stack moves upward from the bit as bit depth changes.",body)]
     story += [PageBreak()]
 
     # 3. Well schematic
-    story += [P("3. Well Schematic",h1),P(f"{meta['well_name']} Well - Hole Section {r['oh']:.2f} in",ParagraphStyle("schemec",parent=center,fontSize=11,fontName="Helvetica-Bold")),Spacer(1,3*mm)]
+    story += [P("3. Well Schematic",h1),P(f"{meta['well_name']} Well - Hole Section {r['oh']:.2f} in",ParagraphStyle("schemec",parent=center,fontSize=11,fontName="Helvetica-Bold"))]
+    if r.get("geom_mode")=="survey":
+        story.append(P(f"Survey trajectory | TD {r['td']:,.0f} m | Max inclination {r.get('inc',0):.1f}° | TVD {r.get('tvd_td', float('nan')):,.0f} m",center))
+    if r.get("bha_mode")=="complex":
+        story.append(P("Schematic boxes group drill pipe, HWDP, and the remaining bottomhole assembly. Component-by-component intervals are in Section 1.3.",small))
+    story.append(Spacer(1,3*mm))
     sb=io.BytesIO(); schematic.save(sb,format="PNG"); sb.seek(0); story += [RLImage(sb,width=105*mm,height=147*mm,hAlign="CENTER"),PageBreak()]
 
     # 4. Hydraulic setup and assessment result
     story += [P("4. Hydraulic Setup Data",h1),P("4.1 Setup Parameters",h2)]
     story += [df_table(pd.DataFrame([[fmt(r['Q'],0),fmt(r['tfa'],3),fmt(r['rop'],1),fmt(r['cutting_size'],3),fmt(r['cutting_sg'],2)]],columns=["Flowrate (gpm)","Bit TFA (in²)","ROP (m/hr)","Cutting Size (in)","Cutting Density (SG)"]),widths=[31*mm,32*mm,31*mm,39*mm,45*mm]),P("Bit discharge coefficient (Cd): 0.95",small)]
-    story += [P("4.2 Equipment Pressure Loss",h2),df_table(pd.DataFrame([[fmt(r['surface'],1),fmt(r['motor'],1)]],columns=["Surface Line (psi)","Mud Motor (psi)"]),widths=[45*mm,45*mm]),Spacer(1,4*mm)]
+    if r.get("bha_mode")=="complex":
+        story += [P("4.2 Equipment Pressure Loss",h2),df_table(pd.DataFrame([[fmt(r['surface'],1),fmt(r['motor'],1),fmt(r.get('fixed_bha_dp',0),1)]],columns=["Surface Line (psi)","Mud Motor (psi)","BHA Fixed Pressure Drop (psi)"]),widths=[45*mm,45*mm,58*mm]),P("Section 5 mud-motor loss and BHA fixed pressure drops are added together. Put the motor loss in only one of those two places: if it is a fixed pressure drop on the BHA Mud Motor row, leave Section 5 at 0. Filling both counts both.",small),Spacer(1,4*mm)]
+    else:
+        story += [P("4.2 Equipment Pressure Loss",h2),df_table(pd.DataFrame([[fmt(r['surface'],1),fmt(r['motor'],1)]],columns=["Surface Line (psi)","Mud Motor (psi)"]),widths=[45*mm,45*mm]),Spacer(1,4*mm)]
 
     story += [P("5. Hydraulic & Hole Cleaning Assessment Results",h1),P("5.1 Pressure Loss Summary",h2)]
     # Keep bit separate from string in the summary.
@@ -1083,7 +1977,10 @@ def make_pdf(r,meta,schematic,pressure_curve_df):
     story += [P("7.2 Wellbore Minimum Circulating Flowrate by Bit Depth",h2)]
     mf=r['minflow'][["Depth (m)","Minimum Flowrate (gpm)","Limiting Criterion","Governing Section","Governing Drillstring Component","Governing From MD (m)","Governing To MD (m)"]].copy().round(2)
     story.append(df_table(mf,widths=[18*mm,27*mm,29*mm,23*mm,30*mm,21*mm,21*mm]))
-    story += [P("7.3 Drillstring Pressure Loss — Detailed (DP/HWDP Body + ITJ + DC)",h2),P(f"ITJ inputs: DP ID {r['dp_tj_id']:.3f} in | HWDP ID {r['hwdp_tj_id']:.3f} in | Average Joint Length {r['avg_joint_length']:.3f} m | Total Internal ITJ Loss {r['tj_loss']:.1f} psi",small)]
+    if r.get("bha_mode")=="complex":
+        story += [P("7.3 Drillstring Pressure Loss — Detailed (component body + tool joint)",h2),P(f"Total internal tool-joint loss {r['tj_loss']:.1f} psi. Tool-joint loss is included only for components with both Tool Joint ID and Average Joint Length. Fixed tool pressure drops total {r.get('fixed_bha_dp',0):.1f} psi and are reported in the pressure summary, not in this friction table.",small)]
+    else:
+        story += [P("7.3 Drillstring Pressure Loss — Detailed (DP/HWDP Body + ITJ + DC)",h2),P(f"ITJ inputs: DP ID {r['dp_tj_id']:.3f} in | HWDP ID {r['hwdp_tj_id']:.3f} in | Average Joint Length {r['avg_joint_length']:.3f} m | Total Internal ITJ Loss {r['tj_loss']:.1f} psi",small)]
     prows=pd.DataFrame(r['prows'],columns=["Component","Length / Connections","ID (in)","Velocity (ft/s)","Reynolds","Flow Regime / TJ K","Fanning f / Ktj","Pressure Loss (psi)"]).round(2)
     story.append(df_table(prows,widths=[24*mm,30*mm,20*mm,25*mm,25*mm,34*mm,26*mm,22*mm]))
     story += [P("7.4 Annulus Pressure Loss — Detailed",h2)]
@@ -1117,123 +2014,328 @@ def interactive_pressure_matplotlib(df,Q):
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(figsize=(8,3)); ax.plot(df.iloc[:,0],df.iloc[:,1],linewidth=2); row=df.iloc[(df.iloc[:,0]-Q).abs().argmin()]; ax.scatter([Q],[row.iloc[1]],s=28); ax.set_xlabel("Flow Rate (gpm)"); ax.set_ylabel("Pressure Loss (psi)"); ax.grid(True,alpha=.25); fig.tight_layout(); return fig
 
+def trajectory_figure(traj):
+    """Vertical section and inclination preview for an uploaded survey."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    vs_col="Vertical Section (m)" if "Vertical Section (m)" in traj.columns else "Displacement (m)"
+    fig=make_subplots(rows=1, cols=2, subplot_titles=("Vertical section", "Inclination"), horizontal_spacing=0.12)
+    fig.add_trace(go.Scatter(x=traj[vs_col], y=traj["TVD (m)"], mode="lines+markers", name="Vertical section", hovertemplate="VS %{x:.1f} m<br>TVD %{y:.1f} m<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=traj["Inc (°)"], y=traj["MD (m)"], mode="lines+markers", name="Inclination", hovertemplate="Inc %{x:.2f}°<br>MD %{y:.1f} m<extra></extra>"), row=1, col=2)
+    fig.update_yaxes(autorange="reversed", title_text="TVD (m)", row=1, col=1)
+    fig.update_yaxes(autorange="reversed", title_text="MD (m)", row=1, col=2)
+    fig.update_xaxes(title_text=vs_col, row=1, col=1)
+    fig.update_xaxes(title_text="Inclination (°)", row=1, col=2)
+    fig.update_layout(height=380, margin=dict(l=40, r=10, t=40, b=40), showlegend=False)
+    return fig
+
+XLSX_MIME="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 # ---------------- INPUTS ----------------
-left,mid,right=st.columns([.27,.43,.30],gap="small")
-with left:
-    st.markdown('<div class="section">1. Well Geometry</div>',unsafe_allow_html=True)
-    td=st.number_input("Total Depth (TD), m",1.,15000.,2500.,50.)
-    previous_casing_depth=st.number_input("Previous Casing Depth, m",1.,15000.,1000.,50.)
-    kop=st.number_input("KOP, m",0.,14000.,400.,50.)
-    eob=st.number_input("EOB, m",0.,14000.,700.,50.)
-    inc=st.number_input("Final Inclination, °",0.,90.,30.,1.)
-    casing_spec=st.selectbox("Previous Casing Spec",list(API_CASING.keys()),index=list(API_CASING.keys()).index("13-3/8 in × 72.00 lb/ft"))
-    casing_data=API_CASING[casing_spec]; st.caption(f"OD {casing_data['od']:.3f} in | ID {casing_data['id']:.3f} in | Drift {casing_data['drift']:.3f} in")
-    oh_hole=st.number_input("Open Hole Size, in",1.,30.,12.25,.25)
-    st.markdown('<div class="section">2. Drill String Components</div>',unsafe_allow_html=True)
-    dc_len=st.number_input("Drill Collar (DC) length, m",0.,10000.,200.,50.); dc_id=st.number_input("DC ID, in",.1,15.,2.750,.001,format="%.3f"); dc_od=st.number_input("DC OD, in",.1,20.,8.000,.001,format="%.3f")
-    hwdp_len=st.number_input("HWDP length, m",0.,10000.,300.,50.); hwdp_id=st.number_input("HWDP ID, in",.1,15.,3.000,.001,format="%.3f"); hwdp_od=st.number_input("HWDP OD, in",.1,20.,5.000,.001,format="%.3f"); hwdp_tj_id=st.number_input("HWDP Tool Joint ID, in",.1,15.,3.063,.001,format="%.3f")
-    dp_len=max(td-dc_len-hwdp_len,0.); st.number_input("Drill Pipe (DP) length, m",value=float(dp_len),disabled=True); dp_id=st.number_input("DP ID, in",.1,15.,4.276,.001,format="%.3f"); dp_od=st.number_input("DP OD, in",.1,20.,5.000,.001,format="%.3f"); dp_tj_id=st.number_input("DP Tool Joint ID, in",.1,15.,3.500,.001,format="%.3f")
-    avg_joint_length=st.number_input("Average Joint Length, m",1.,20.,9.144,.001)
-with mid:
-    st.markdown('<div class="section">Well Schematic</div>',unsafe_allow_html=True); st.image(render_schematic(td,previous_casing_depth,dp_len,hwdp_len,dc_len),use_container_width=True); st.caption(f"J-Type profile | TD {td:,.0f} m | KOP {kop:,.0f} m | EOB {eob:,.0f} m | Final Inclination {inc:.1f}°")
-with right:
-    st.markdown('<div class="result">3. Mud Properties</div>',unsafe_allow_html=True)
-    mw=st.number_input("Mud Weight (MW), ppg",1.,25.,9.2,.1); r600=st.number_input("R600",.1,500.,50.,1.); r300=st.number_input("R300",.1,500.,40.,1.)
-    try:
-        n,k=pl(r600,r300); pv=r600-r300; yp=2*r300-r600; st.write(f"**PV:** {pv:.1f} cP"); st.write(f"**YP:** {yp:.1f} lb/100 ft²"); st.write(f"**Power Law n:** {n:.3f}"); st.write(f"**Power Law k:** {k:.5f}")
-    except ValueError as e: n=k=None; pv=yp=None; st.error(str(e))
-    st.markdown('<div class="result">4. Flow Rate & Bit</div>',unsafe_allow_html=True); Q=st.number_input("Flow Rate, gpm",1.,5000.,900.,10.); tfa=st.number_input("Bit TFA, in²",.001,10.,2.086,.001,format="%.3f")
-    st.markdown('<div class="result">5. Equipment Pressure Loss</div>',unsafe_allow_html=True); surface=st.number_input("Surface Line Pressure Loss, psi",0.,10000.,100.,10.); motor=st.number_input("Mud Motor Pressure Loss, psi",0.,10000.,0.,10.)
-    st.markdown('<div class="result">6. Hole Cleaning Input</div>',unsafe_allow_html=True); rop=st.number_input("Rate of Penetration (ROP), m/hr",.1,500.,8.,1.); cutting_size=st.number_input("Cutting Size, in",.001,2.,.250,.001,format="%.3f"); cutting_sg=st.number_input("Cutting Density, SG",.1,5.,2.65,.01)
+def main():
+    _render_shell()
+    left,mid,right=st.columns([.27,.43,.30],gap="small")
+    with left:
+        st.markdown('<div class="section">1. Well Geometry</div>',unsafe_allow_html=True)
+        geom_mode=st.radio("Geometry input",["Manual J-Type Profile","Upload Well Survey (Excel)"],index=0,key="geom_mode")
+        survey_df=None
+        survey_errors=[]
+        survey_warnings=[]
+        traj_preview=None
+        tvd_td=None
+        if geom_mode=="Manual J-Type Profile":
+            td=st.number_input("Total Depth (TD), m",1.,15000.,2500.,50.)
+            previous_casing_depth=st.number_input("Previous Casing Depth, m",1.,15000.,1000.,50.)
+            kop=st.number_input("KOP, m",0.,14000.,400.,50.)
+            eob=st.number_input("EOB, m",0.,14000.,700.,50.)
+            inc=st.number_input("Final Inclination, °",0.,90.,30.,1.)
+            casing_spec=st.selectbox("Previous Casing Spec",list(API_CASING.keys()),index=list(API_CASING.keys()).index("13-3/8 in × 72.00 lb/ft"))
+            casing_data=API_CASING[casing_spec]; st.caption(f"OD {casing_data['od']:.3f} in | ID {casing_data['id']:.3f} in | Drift {casing_data['drift']:.3f} in")
+            oh_hole=st.number_input("Open Hole Size, in",1.,30.,12.25,.25)
+        else:
+            st.download_button("Download Survey Template",data=survey_template_bytes(),file_name="well_survey_template.xlsx",mime=XLSX_MIME,use_container_width=True,key="survey_template_download")
+            st.caption("Template columns are MD, Inc, and Azimuth only. The tool calculates TVD, north, east, dogleg, and vertical section.")
+            survey_file=st.file_uploader("Upload Well Survey (Excel)",type=["xlsx","xls"],key="survey_upload")
+            if survey_file is not None:
+                survey_df,survey_errors,survey_warnings=parse_survey_excel(survey_file)
+            for msg in survey_errors:
+                st.error(msg)
+            for msg in survey_warnings:
+                st.warning(msg)
+            if survey_df is not None and not survey_errors:
+                td=float(survey_df["MD"].max())
+                inc=float(survey_df["Inc"].max())
+                traj_preview=min_curvature_trajectory(survey_df)
+                tvd_td=float(traj_preview["TVD (m)"].iloc[-1])
+                st.caption(f"Survey loaded | TD {td:,.1f} m | max inclination {inc:,.2f}° | TVD {tvd_td:,.1f} m")
+            else:
+                td=None
+                inc=0.0
+                st.info("Upload an Excel survey with MD (m), Inc (deg), and Azimuth (deg).")
+            kop=0.0
+            eob=0.0
+            previous_casing_depth=st.number_input("Previous Casing Depth, m",1.,15000.,1000.,50.)
+            casing_spec=st.selectbox("Previous Casing Spec",list(API_CASING.keys()),index=list(API_CASING.keys()).index("13-3/8 in × 72.00 lb/ft"))
+            casing_data=API_CASING[casing_spec]; st.caption(f"OD {casing_data['od']:.3f} in | ID {casing_data['id']:.3f} in | Drift {casing_data['drift']:.3f} in")
+            oh_hole=st.number_input("Open Hole Size, in",1.,30.,12.25,.25)
+            casing_err=previous_casing_error(previous_casing_depth, td)
+            if td is not None and casing_err:
+                st.error(casing_err)
+            elif td is not None:
+                st.caption(f"Survey TD {td:,.1f} m is used for hydraulics, hole cleaning, and the report. KOP / EOB / final inclination are not used in survey mode.")
 
-st.markdown('<div class="section">7. Report Information</div>',unsafe_allow_html=True)
-ri1,ri2,ri3,ri4=st.columns(4)
-with ri1: well_name=st.text_input("Well Name",value="WP07"); project=st.text_input("Project / Field Name",value="KKI Make-up Well Patuha 2026")
-with ri2: client=st.text_input("Client / Company",value="Geo Dipa Energi"); location=st.text_input("Location",value="Patuha, West Java")
-with ri3: prepared_by=st.text_input("Prepared By",value="Rigsis Drilling Team"); report_number=st.text_input("Report Number",value="1")
-with ri4: revision=st.text_input("Revision",value="0"); st.text_input("Assessment Type",value="Preliminary Hydraulic & Hole Cleaning Assessment",disabled=True)
-report_date=date.today()
-st.caption(f"Report Date: {report_date.strftime("%d/%m/%Y")} (automatic)")
+        st.markdown('<div class="section">2. Drill String Components</div>',unsafe_allow_html=True)
+        bha_mode=st.radio("BHA input",["Simple BHA","Complex BHA"],index=0,key="bha_mode")
+        bha_components=None
+        bha_errors=[]
+        bha_warnings=[]
+        bha_notes=[]
+        if bha_mode=="Simple BHA":
+            if td is None:
+                st.info("Load a valid survey (or switch to the manual profile) before entering the simple BHA. Drill-pipe length is TD minus HWDP and DC.")
+                dp_len=hwdp_len=dc_len=0.0
+                dc_id,dc_od=2.750,8.000
+                hwdp_id,hwdp_od,hwdp_tj_id=3.000,5.000,3.063
+                dp_id,dp_od,dp_tj_id=4.276,5.000,3.500
+                avg_joint_length=9.144
+            else:
+                dc_len=st.number_input("Drill Collar (DC) length, m",0.,10000.,200.,50.); dc_id=st.number_input("DC ID, in",.1,15.,2.750,.001,format="%.3f"); dc_od=st.number_input("DC OD, in",.1,20.,8.000,.001,format="%.3f")
+                hwdp_len=st.number_input("HWDP length, m",0.,10000.,300.,50.); hwdp_id=st.number_input("HWDP ID, in",.1,15.,3.000,.001,format="%.3f"); hwdp_od=st.number_input("HWDP OD, in",.1,20.,5.000,.001,format="%.3f"); hwdp_tj_id=st.number_input("HWDP Tool Joint ID, in",.1,15.,3.063,.001,format="%.3f")
+                dp_len=max(td-dc_len-hwdp_len,0.); st.number_input("Drill Pipe (DP) length, m",value=float(dp_len),disabled=True); dp_id=st.number_input("DP ID, in",.1,15.,4.276,.001,format="%.3f"); dp_od=st.number_input("DP OD, in",.1,20.,5.000,.001,format="%.3f"); dp_tj_id=st.number_input("DP Tool Joint ID, in",.1,15.,3.500,.001,format="%.3f")
+                avg_joint_length=st.number_input("Average Joint Length, m",1.,20.,9.144,.001)
+        else:
+            st.download_button("Download BHA Excel Template",data=bha_template_bytes(),file_name="complex_bha_template.xlsx",mime=XLSX_MIME,use_container_width=True,key="bha_template_download")
+            st.caption("Fill the sheet from the bit (first row) to surface (last row). Leave the top DP length blank or Auto to fill the rest of the well. Fixed pressure drops are added to Section 5 Mud Motor loss — if the motor loss is already in the sheet, leave Section 5 at 0.")
+            bha_file=st.file_uploader("Upload Complex BHA (Excel)",type=["xlsx","xls"],key="bha_upload")
+            if bha_file is None:
+                st.info("Upload a complex BHA workbook to replace the simple DP / HWDP / DC string.")
+            elif td is None:
+                bha_errors=["A valid TD is required before the BHA length can be checked."]
+            else:
+                bha_components,bha_errors,bha_warnings,bha_notes=parse_bha_excel(bha_file,td,oh_hole,casing_data["id"])
+            for msg in bha_errors:
+                st.error(msg)
+            for msg in bha_warnings:
+                st.warning(msg)
+            for msg in bha_notes:
+                st.info(msg)
+            if bha_components:
+                legacy=_legacy_bha_dimensions(bha_components, td)
+                dp_len,hwdp_len,dc_len=legacy["dp_len"],legacy["hwdp_len"],legacy["dc_len"]
+                dp_id,dp_od,dp_tj_id=legacy["dp_id"],legacy["dp_od"],legacy["dp_tj_id"]
+                hwdp_id,hwdp_od,hwdp_tj_id=legacy["hwdp_id"],legacy["hwdp_od"],legacy["hwdp_tj_id"]
+                dc_id,dc_od=legacy["dc_id"],legacy["dc_od"]
+                avg_joint_length=legacy["avg_joint_length"] or 9.144
+                st.success(f"{len(bha_components)} components loaded. String length {sum(c['length'] for c in bha_components):,.2f} m, TD {td:,.2f} m.")
+            else:
+                dp_len=hwdp_len=dc_len=0.0
+                dc_id,dc_od=2.750,8.000
+                hwdp_id,hwdp_od,hwdp_tj_id=3.000,5.000,3.063
+                dp_id,dp_od,dp_tj_id=4.276,5.000,3.500
+                avg_joint_length=9.144
+    with mid:
+        st.markdown('<div class="section">Well Schematic</div>',unsafe_allow_html=True)
+        if td is None:
+            st.info("Upload a valid well survey to display the schematic.")
+        else:
+            if traj_preview is not None:
+                st.plotly_chart(trajectory_figure(traj_preview),use_container_width=True,key="survey_trajectory_plot")
+            st.image(render_schematic(td,previous_casing_depth,dp_len,hwdp_len,dc_len),use_container_width=True)
+            if geom_mode=="Upload Well Survey (Excel)" and traj_preview is not None:
+                caption=f"Survey trajectory (minimum curvature) | TD {td:,.0f} m | Max inclination {inc:.1f}° | TVD {tvd_td:,.0f} m"
+            else:
+                caption=f"J-Type profile | TD {td:,.0f} m | KOP {kop:,.0f} m | EOB {eob:,.0f} m | Final Inclination {inc:.1f}°"
+            if bha_mode=="Complex BHA" and bha_components:
+                stack=" → ".join(f"{c['name']} {c['length']:.0f} m" for c in reversed(bha_components))
+                if len(stack)>220:
+                    stack=stack[:217]+"..."
+                caption+=f" | BHA, bit to surface: {stack}"
+            st.caption(caption)
+    with right:
+        st.markdown('<div class="result">3. Mud Properties</div>',unsafe_allow_html=True)
+        mw=st.number_input("Mud Weight (MW), ppg",1.,25.,9.2,.1); r600=st.number_input("R600",.1,500.,50.,1.); r300=st.number_input("R300",.1,500.,40.,1.)
+        try:
+            n,k=pl(r600,r300); pv=r600-r300; yp=2*r300-r600; st.write(f"**PV:** {pv:.1f} cP"); st.write(f"**YP:** {yp:.1f} lb/100 ft²"); st.write(f"**Power Law n:** {n:.3f}"); st.write(f"**Power Law k:** {k:.5f}")
+        except ValueError as e: n=k=None; pv=yp=None; st.error(str(e))
+        st.markdown('<div class="result">4. Flow Rate & Bit</div>',unsafe_allow_html=True); Q=st.number_input("Flow Rate, gpm",1.,5000.,900.,10.); tfa=st.number_input("Bit TFA, in²",.001,10.,2.086,.001,format="%.3f")
+        st.markdown('<div class="result">5. Equipment Pressure Loss</div>',unsafe_allow_html=True); surface=st.number_input("Surface Line Pressure Loss, psi",0.,10000.,100.,10.); motor=st.number_input("Mud Motor Pressure Loss, psi",0.,10000.,0.,10.)
+        if bha_mode=="Complex BHA":
+            st.caption("This mud-motor value is added to any Fixed Pressure Drop on the uploaded BHA. Use only one of them for the motor, or both will be included.")
+        st.markdown('<div class="result">6. Hole Cleaning Input</div>',unsafe_allow_html=True); rop=st.number_input("Rate of Penetration (ROP), m/hr",.1,500.,8.,1.); cutting_size=st.number_input("Cutting Size, in",.001,2.,.250,.001,format="%.3f"); cutting_sg=st.number_input("Cutting Density, SG",.1,5.,2.65,.01)
 
-if "calc" not in st.session_state: st.session_state.calc=None
-p={"td":td,"pc":previous_casing_depth,"kop":kop,"eob":eob,"inc":inc,"casing":casing_data,"oh":oh_hole,"dc_len":dc_len,"dc_id":dc_id,"dc_od":dc_od,"hwdp_len":hwdp_len,"hwdp_id":hwdp_id,"hwdp_od":hwdp_od,"hwdp_tj_id":hwdp_tj_id,"dp_id":dp_id,"dp_od":dp_od,"dp_tj_id":dp_tj_id,"avg_joint_length":avg_joint_length,"mw":mw,"r600":r600,"r300":r300,"Q":Q,"tfa":tfa,"surface":surface,"motor":motor,"rop":rop,"cutting_size":cutting_size,"cutting_sg":cutting_sg}
+    if traj_preview is not None:
+        st.markdown("**Survey preview — minimum curvature**")
+        closure=float(traj_preview["Displacement (m)"].iloc[-1])
+        vs_azi=float(traj_preview.attrs.get("vs_azimuth_deg",0.0))
+        s1,s2,s3,s4,s5=st.columns(5)
+        s1.metric("Survey TD",f"{td:,.1f} m")
+        s2.metric("Max Inclination",f"{inc:,.2f}°")
+        s3.metric("TVD at TD",f"{tvd_td:,.1f} m")
+        s4.metric("Closure",f"{closure:,.1f} m")
+        s5.metric("Max DLS",f"{float(traj_preview['DLS (°/30m)'].max()):,.2f} °/30m")
+        st.caption(f"{len(survey_df)} stations. Vertical section is projected on the closure azimuth at TD ({vs_azi:.1f}°).")
+        survey_fmt={c:"{:,.2f}" for c in traj_preview.columns if c!="Point"}
+        st.dataframe(traj_preview.style.format(survey_fmt),use_container_width=True,hide_index=True)
+    if bha_components:
+        st.markdown("**Complex BHA preview — surface to bit**")
+        bha_view=bha_preview_frame(bha_components)
+        st.dataframe(bha_view.style.format({
+            "MD From (m)":"{:,.2f}","MD To (m)":"{:,.2f}","Length (m)":"{:,.2f}",
+            "OD (in)":"{:,.3f}","ID (in)":"{:,.3f}","Tool Joint ID (in)":"{:,.3f}",
+            "Avg Joint Length (m)":"{:,.3f}","Fixed Pressure Drop (psi)":"{:,.1f}",
+        }, na_rep=""),use_container_width=True,hide_index=True)
 
-if st.button("Calculate Hydraulic Pressure",type="primary",use_container_width=True):
-    if not (kop<eob<td and previous_casing_depth<td): st.error("Check KOP, EOB, casing depth, and TD.")
-    else: st.session_state.calc=calculate(p)
+    st.markdown('<div class="section">7. Report Information</div>',unsafe_allow_html=True)
+    ri1,ri2,ri3,ri4=st.columns(4)
+    with ri1: well_name=st.text_input("Well Name",value="WP07"); project=st.text_input("Project / Field Name",value="KKI Make-up Well Patuha 2026")
+    with ri2: client=st.text_input("Client / Company",value="Geo Dipa Energi"); location=st.text_input("Location",value="Patuha, West Java")
+    with ri3: prepared_by=st.text_input("Prepared By",value="Rigsis Drilling Team"); report_number=st.text_input("Report Number",value="1")
+    with ri4: revision=st.text_input("Revision",value="0"); st.text_input("Assessment Type",value="Preliminary Hydraulic & Hole Cleaning Assessment",disabled=True)
+    report_date=date.today()
+    st.caption(f"Report Date: {report_date.strftime('%d/%m/%Y')} (automatic)")
 
-r=st.session_state.calc
-if r:
-    st.divider(); st.markdown('<div class="result">Hydraulic & Hole Cleaning Assessment Results</div>',unsafe_allow_html=True)
-    c1,c2,c3=st.columns([.34,.33,.33],gap="small")
-    with c1:
-        st.markdown("**Pressure Loss Summary**")
-        st.dataframe(r["pressure_df"].style.format({"Delta P (psi)":"{:,.1f}","% of Total":"{:,.1f}%"}),use_container_width=True,hide_index=True)
-    with c2:
-        st.markdown("**String Pressure Loss Contributor**")
-        st.pyplot(pie_fig(r["drill_labels"],r["drill_values"],"String Pressure Loss Contributor"),use_container_width=True)
-    with c3:
-        st.markdown("**Annulus Pressure Loss Contributor**")
-        st.pyplot(pie_fig(r["ann_labels"],r["ann_values"],"Annulus Pressure Loss Contributor"),use_container_width=True)
+    if "calc" not in st.session_state: st.session_state.calc=None
+    calc_errors=[]
+    if geom_mode=="Manual J-Type Profile":
+        if not (kop<eob<td and previous_casing_depth<td):
+            calc_errors.append("Check KOP, EOB, casing depth, and TD.")
+    else:
+        if survey_df is None or survey_errors or td is None:
+            calc_errors.append("Upload a valid well survey before calculating.")
+        else:
+            casing_err=previous_casing_error(previous_casing_depth, td)
+            if casing_err:
+                calc_errors.append(casing_err)
+    if bha_mode=="Complex BHA" and (not bha_components or bha_errors):
+        calc_errors.append("Upload a valid complex BHA. The total component length cannot exceed TD.")
+    if n is None:
+        calc_errors.append("Check the mud rheology inputs. R600 must be greater than R300.")
 
-    st.markdown("**Bit Summary**")
-    bs=st.columns(5)
-    for i,(lbl,val) in enumerate([("Bit HP",f"{r['bit_hp']:,.1f}"),("% Power at Bit",f"{r['bit_power']:,.1f}%"),("Nozzle Velocity",f"{r['nozzle_v']:,.0f} ft/s"),("HSI",f"{r['hsi']:,.1f} hp/in²"),("Impact Force",f"{r['impact']:,.0f} lbf")]):
-        bs[i].metric(lbl,val)
-    st.caption(f"Bit hydraulics: Cd = 0.95 | Hole area = {r['hole_area']:,.2f} in² | HSI based on hole area")
+    if st.button("Calculate Hydraulic Pressure",type="primary",use_container_width=True):
+        if calc_errors:
+            for msg in calc_errors:
+                st.error(msg)
+        else:
+            p={"td":td,"pc":previous_casing_depth,"kop":kop,"eob":eob,"inc":inc,"casing":casing_data,"oh":oh_hole,"dc_len":dc_len,"dc_id":dc_id,"dc_od":dc_od,"hwdp_len":hwdp_len,"hwdp_id":hwdp_id,"hwdp_od":hwdp_od,"hwdp_tj_id":hwdp_tj_id,"dp_id":dp_id,"dp_od":dp_od,"dp_tj_id":dp_tj_id,"avg_joint_length":avg_joint_length,"mw":mw,"r600":r600,"r300":r300,"Q":Q,"tfa":tfa,"surface":surface,"motor":motor,"rop":rop,"cutting_size":cutting_size,"cutting_sg":cutting_sg,"geom_mode":"survey" if geom_mode=="Upload Well Survey (Excel)" else "jtype","bha_mode":"complex" if bha_mode=="Complex BHA" else "simple"}
+            if p["geom_mode"]=="survey":
+                p["survey_df"]=survey_df
+            if p["bha_mode"]=="complex":
+                p["bha_components"]=bha_components
+            try:
+                st.session_state.calc=calculate(p)
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"Calculation failed: {exc}")
 
-    st.markdown("**Hole Cleaning Summary**")
-    hca,hcb,hcc,hcd,hce=st.columns(5)
-    hca.metric("Maximum CC",f"{r['worst_cc']:,.2f} %")
-    hcb.metric("Minimum Transport Velocity",f"{r['worst_ct']:,.2f} ft/min")
-    hcc.metric("Maximum Allowable ROP",f"{r['max_allowable_rop']:,.2f} m/hr")
-    hcd.metric("Minimum Flowrate",f"{r['minflow']['Minimum Flowrate (gpm)'].max():,.0f} gpm")
-    with hce:
-        st.markdown(f"""<div style='border:1px solid rgba(250,250,250,.35);border-radius:8px;padding:8px 10px;min-height:88px;box-sizing:border-box;'>
+    r=st.session_state.calc
+    if r:
+        st.divider(); st.markdown('<div class="result">Hydraulic & Hole Cleaning Assessment Results</div>',unsafe_allow_html=True)
+        c1,c2,c3=st.columns([.34,.33,.33],gap="small")
+        with c1:
+            st.markdown("**Pressure Loss Summary**")
+            st.dataframe(r["pressure_df"].style.format({"Delta P (psi)":"{:,.1f}","% of Total":"{:,.1f}%"}),use_container_width=True,hide_index=True)
+            if r.get("bha_mode")=="complex":
+                st.caption("BHA fixed pressure drops are their own line. Section 5 Mud Motor is extra. A motor loss entered in both places is counted twice; leave Section 5 at 0 when the loss is already on the BHA.")
+        with c2:
+            st.markdown("**String Pressure Loss Contributor**")
+            st.pyplot(pie_fig(r["drill_labels"],r["drill_values"],"String Pressure Loss Contributor"),use_container_width=True)
+        with c3:
+            st.markdown("**Annulus Pressure Loss Contributor**")
+            st.pyplot(pie_fig(r["ann_labels"],r["ann_values"],"Annulus Pressure Loss Contributor"),use_container_width=True)
+
+        st.markdown("**Bit Summary**")
+        bs=st.columns(5)
+        for i,(lbl,val) in enumerate([("Bit HP",f"{r['bit_hp']:,.1f}"),("% Power at Bit",f"{r['bit_power']:,.1f}%"),("Nozzle Velocity",f"{r['nozzle_v']:,.0f} ft/s"),("HSI",f"{r['hsi']:,.1f} hp/in²"),("Impact Force",f"{r['impact']:,.0f} lbf")]):
+            bs[i].metric(lbl,val)
+        st.caption(f"Bit hydraulics: Cd = 0.95 | Hole area = {r['hole_area']:,.2f} in² | HSI based on hole area")
+
+        st.markdown("**Hole Cleaning Summary**")
+        hca,hcb,hcc,hcd,hce=st.columns(5)
+        hca.metric("Maximum CC",f"{r['worst_cc']:,.2f} %")
+        hcb.metric("Minimum Transport Velocity",f"{r['worst_ct']:,.2f} ft/min")
+        hcc.metric("Maximum Allowable ROP",f"{r['max_allowable_rop']:,.2f} m/hr")
+        hcd.metric("Minimum Flowrate",f"{r['minflow']['Minimum Flowrate (gpm)'].max():,.0f} gpm")
+        with hce:
+            st.markdown(f"""<div style='border:1px solid rgba(250,250,250,.35);border-radius:8px;padding:8px 10px;min-height:88px;box-sizing:border-box;'>
 <div style='font-size:0.82rem;color:rgba(250,250,250,.72);margin-bottom:4px;'>Limiting Criterion</div>
 <div style='font-size:1.15rem;line-height:1.18;white-space:normal;overflow-wrap:anywhere;word-break:break-word;'>{r['limiting_criterion']}</div>
 </div>""",unsafe_allow_html=True)
-    st.caption("Screening limits: Cutting Concentration ≤ 5% | Transport Velocity > 0 ft/min | Annular Velocity ≥ 100 ft/min")
+        st.caption("Screening limits: Cutting Concentration ≤ 5% | Transport Velocity > 0 ft/min | Annular Velocity ≥ 100 ft/min")
 
-    st.markdown("**Flowrate vs Pressure Loss**")
-    qmax=max(1000.,Q*1.75,2000.)
-    flows=[max(50.,qmax*i/30) for i in range(1,31)]
-    flows=sorted(set(flows+[Q]))
-    curve=pressure_curve(flows,(mw,n,k,r["dp_len"],dp_id,dp_tj_id,avg_joint_length,hwdp_len,hwdp_id,hwdp_tj_id,dc_len,dc_id,previous_casing_depth,casing_data,oh_hole,dp_od,hwdp_od,dc_od,tfa,surface,motor))
-    st.plotly_chart(interactive_pressure(curve,Q),use_container_width=True,key="pressure_loss_vs_flowrate")
+        st.markdown("**Flowrate vs Pressure Loss**")
+        curve=None
+        if n is None:
+            st.error("Mud rheology is invalid, so the flowrate curve cannot be redrawn. Correct R600 and R300.")
+        else:
+            qmax=max(1000.,Q*1.75,2000.)
+            flows=[max(50.,qmax*i/30) for i in range(1,31)]
+            flows=sorted(set(flows+[Q]))
+            if r.get("bha_mode")=="complex" and r.get("bha_components"):
+                curve=pressure_curve_bha(flows,mw,n,k,r["bha_components"],previous_casing_depth,casing_data,oh_hole,tfa,surface,motor)
+            else:
+                curve=pressure_curve(flows,(mw,n,k,r["dp_len"],dp_id,dp_tj_id,avg_joint_length,hwdp_len,hwdp_id,hwdp_tj_id,dc_len,dc_id,previous_casing_depth,casing_data,oh_hole,dp_od,hwdp_od,dc_od,tfa,surface,motor))
+            st.plotly_chart(interactive_pressure(curve,Q),use_container_width=True,key="pressure_loss_vs_flowrate")
 
-    st.markdown("**Maximum Allowable ROP vs Depth**")
-    st.plotly_chart(rop_depth_fig(r["rop_depth_df"]),use_container_width=True,key="max_rop_vs_depth")
-    st.markdown("**Wellbore Minimum Circulating Flowrate vs Bit Depth**")
-    st.plotly_chart(minflow_sensitivity_fig(r["minflow_sens_df"]),use_container_width=True,key="minimum_flowrate_vs_depth")
-    st.caption("At each bit depth, the tool checks every active casing/open-hole segment with the dynamically positioned DP/HWDP/DC. The reported minimum flowrate is the governing maximum Qmin among those segments.")
+        st.markdown("**Maximum Allowable ROP vs Depth**")
+        st.plotly_chart(rop_depth_fig(r["rop_depth_df"]),use_container_width=True,key="max_rop_vs_depth")
+        st.markdown("**Wellbore Minimum Circulating Flowrate vs Bit Depth**")
+        st.plotly_chart(minflow_sensitivity_fig(r["minflow_sens_df"]),use_container_width=True,key="minimum_flowrate_vs_depth")
+        if r.get("bha_mode")=="complex":
+            st.caption("At each bit depth, the tool checks every active casing/open-hole segment with the uploaded BHA stacked upward from the bit. The reported minimum flowrate is the governing maximum Qmin among those segments.")
+        else:
+            st.caption("At each bit depth, the tool checks every active casing/open-hole segment with the dynamically positioned DP/HWDP/DC. The reported minimum flowrate is the governing maximum Qmin among those segments.")
 
-    st.markdown('<div class="result">Detailed Pressure Loss & Hole Cleaning</div>',unsafe_allow_html=True)
-    traj_display=r["traj"]
-    st.markdown("**Well Trajectory Summary — Minimum Curvature Method**")
-    st.dataframe(traj_display.style.format({c:"{:,.2f}" for c in traj_display.columns if c!="Point"}),use_container_width=True,hide_index=True)
-    st.markdown("**Drillstring Pressure Loss — Detailed (DP/HWDP Body + ITJ + DC)**")
-    tjc1,tjc2,tjc3,tjc4=st.columns(4)
-    tjc1.metric("Total ITJ Loss",f"{r['tj_loss']:,.1f} psi")
-    tjc2.metric("Average Joint Length",f"{avg_joint_length:,.3f} m")
-    tjc3.metric("DP ITJ ID",f"{dp_tj_id:.3f} in")
-    tjc4.metric("HWDP ITJ ID",f"{hwdp_tj_id:.3f} in")
-    st.dataframe(pd.DataFrame(r["prows"],columns=["Component","Length / Connections","ID (in)","Velocity (ft/s)","Reynolds","Flow Regime / TJ K","Fanning f / Ktj","Pressure Loss (psi)"]).style.format({"Length / Connections":"{:,.1f}","ID (in)":"{:,.3f}","Velocity (ft/s)":"{:,.2f}","Reynolds":"{:,.0f}","ΔP (psi)":"{:,.1f}"}),use_container_width=True,hide_index=True)
-    st.markdown("**Annulus Pressure Loss — Detailed**")
-    st.dataframe(pd.DataFrame(r["arows"],columns=["Component","MD From (m)","MD To (m)","Length (m)","Hole ID (in)","Pipe OD (in)","Section","Velocity (ft/s)","Reynolds","Flow Regime","Fanning f","Pressure Loss (psi)"]).style.format({"MD From (m)":"{:,.0f}","MD To (m)":"{:,.0f}","Length (m)":"{:,.1f}","Hole ID (in)":"{:,.3f}","Pipe OD (in)":"{:,.3f}","Velocity (ft/s)":"{:,.2f}","Reynolds":"{:,.0f}","Fanning f":"{:,.4f}","ΔP (psi)":"{:,.1f}"}),use_container_width=True,hide_index=True)
-    st.markdown("**Hole Cleaning — 30 m Interval**")
-    st.dataframe(r["hc_df"].drop(columns=["Transport Ratio","Inclination Factor"]).style.format({c:"{:,.2f}" for c in r["hc_df"].columns if c not in ["Section","Drillstring Component","Inclination Factor"]}),use_container_width=True,hide_index=True)
-    st.markdown("**Maximum Allowable ROP by Depth — Current Input Flowrate**")
-    rop_limit_display = r["rop_limit_df"].copy()
-    rop_numeric_cols = rop_limit_display.select_dtypes(include="number").columns.tolist()
-    st.dataframe(rop_limit_display.style.format({c: "{:,.2f}" for c in rop_numeric_cols}), use_container_width=True, hide_index=True)
-    st.markdown("**Wellbore Minimum Circulating Flowrate by Bit Depth**")
-    st.dataframe(r["minflow"].style.format({"Depth (m)":"{:,.0f}","Minimum Flowrate (gpm)":"{:,.1f}","Governing From MD (m)":"{:,.0f}","Governing To MD (m)":"{:,.0f}"}),use_container_width=True,hide_index=True)
+        st.markdown('<div class="result">Detailed Pressure Loss & Hole Cleaning</div>',unsafe_allow_html=True)
+        traj_display=r["traj"]
+        st.markdown("**Well Trajectory Summary — Minimum Curvature Method**")
+        st.dataframe(traj_display.style.format({c:"{:,.2f}" for c in traj_display.columns if c!="Point"}),use_container_width=True,hide_index=True)
+        if r.get("bha_mode")=="complex":
+            st.markdown("**Drillstring Pressure Loss — Detailed (component body + tool joint)**")
+        else:
+            st.markdown("**Drillstring Pressure Loss — Detailed (DP/HWDP Body + ITJ + DC)**")
+        tjc1,tjc2,tjc3,tjc4=st.columns(4)
+        tjc1.metric("Total ITJ Loss",f"{r['tj_loss']:,.1f} psi")
+        if r.get("bha_mode")=="complex":
+            tjc2.metric("BHA Fixed Pressure Drop",f"{r.get('fixed_bha_dp',0):,.1f} psi")
+            tjc3.metric("BHA Components",f"{len(r.get('bha_components') or [])}")
+            tjc4.metric("Section 5 Mud Motor",f"{motor:,.1f} psi")
+        else:
+            tjc2.metric("Average Joint Length",f"{avg_joint_length:,.3f} m")
+            tjc3.metric("DP ITJ ID",f"{dp_tj_id:.3f} in")
+            tjc4.metric("HWDP ITJ ID",f"{hwdp_tj_id:.3f} in")
+        st.dataframe(pd.DataFrame(r["prows"],columns=["Component","Length / Connections","ID (in)","Velocity (ft/s)","Reynolds","Flow Regime / TJ K","Fanning f / Ktj","Pressure Loss (psi)"]).style.format({"Length / Connections":"{:,.1f}","ID (in)":"{:,.3f}","Velocity (ft/s)":"{:,.2f}","Reynolds":"{:,.0f}","ΔP (psi)":"{:,.1f}"}),use_container_width=True,hide_index=True)
+        st.markdown("**Annulus Pressure Loss — Detailed**")
+        st.dataframe(pd.DataFrame(r["arows"],columns=["Component","MD From (m)","MD To (m)","Length (m)","Hole ID (in)","Pipe OD (in)","Section","Velocity (ft/s)","Reynolds","Flow Regime","Fanning f","Pressure Loss (psi)"]).style.format({"MD From (m)":"{:,.0f}","MD To (m)":"{:,.0f}","Length (m)":"{:,.1f}","Hole ID (in)":"{:,.3f}","Pipe OD (in)":"{:,.3f}","Velocity (ft/s)":"{:,.2f}","Reynolds":"{:,.0f}","Fanning f":"{:,.4f}","ΔP (psi)":"{:,.1f}"}),use_container_width=True,hide_index=True)
+        st.markdown("**Hole Cleaning — 30 m Interval**")
+        st.dataframe(r["hc_df"].drop(columns=["Transport Ratio","Inclination Factor"]).style.format({c:"{:,.2f}" for c in r["hc_df"].columns if c not in ["Section","Drillstring Component","Inclination Factor"]}),use_container_width=True,hide_index=True)
+        st.markdown("**Maximum Allowable ROP by Depth — Current Input Flowrate**")
+        rop_limit_display = r["rop_limit_df"].copy()
+        rop_numeric_cols = rop_limit_display.select_dtypes(include="number").columns.tolist()
+        st.dataframe(rop_limit_display.style.format({c: "{:,.2f}" for c in rop_numeric_cols}), use_container_width=True, hide_index=True)
+        st.markdown("**Wellbore Minimum Circulating Flowrate by Bit Depth**")
+        st.dataframe(r["minflow"].style.format({"Depth (m)":"{:,.0f}","Minimum Flowrate (gpm)":"{:,.1f}","Governing From MD (m)":"{:,.0f}","Governing To MD (m)":"{:,.0f}"}),use_container_width=True,hide_index=True)
 
-    st.divider(); st.markdown("### Generate Report")
-    if st.button("Generate PDF Report",type="secondary",use_container_width=True):
-        meta={"well_name":well_name,"project":project,"client":client,"location":location,"prepared_by":prepared_by,"report_number":report_number,"revision":revision,"report_date":report_date.strftime("%d %B %Y"),"assessment_type":"Preliminary Hydraulic & Hole Cleaning Assessment"}
-        r["well_name"]=well_name; r["inc"]=inc; r["traj"]=traj_display; r["pc"]=previous_casing_depth; r["td"]=td; r["oh"]=oh_hole; r["casing"]=casing_data; r["mw"]=mw; r["r600"]=r600; r["r300"]=r300; r["pv"]=r["pv"]; r["yp"]=r["yp"]; r["n"]=r["n"]; r["k"]=r["k"]; r["Q"]=Q; r["tfa"]=tfa; r["rop"]=rop; r["cutting_size"]=cutting_size; r["cutting_sg"]=cutting_sg; r["surface"]=surface; r["motor"]=motor; r["drill_labels"]=r["drill_labels"]; r["drill_values"]=r["drill_values"]; r["ann_labels"]=r["ann_labels"]; r["ann_values"]=r["ann_values"]; r["dp_len"]=r["dp_len"]; r["hwdp_len"]=hwdp_len; r["dc_len"]=dc_len; r["dp_od"]=dp_od; r["dp_id"]=dp_id; r["hwdp_od"]=hwdp_od; r["hwdp_id"]=hwdp_id; r["dc_od"]=dc_od; r["dc_id"]=dc_id; r["avg_joint_length"]=avg_joint_length; r["dp_tj_id"]=dp_tj_id; r["hwdp_tj_id"]=hwdp_tj_id
-        pdf=make_pdf(r,meta,render_schematic(td,previous_casing_depth,r["dp_len"],hwdp_len,dc_len),curve); st.download_button("Download PDF Report",data=pdf,file_name=f"{well_name}_PDHA_Report_Rev{revision}.pdf",mime="application/pdf",use_container_width=True)
+        st.divider(); st.markdown("### Generate Report")
+        if st.button("Generate PDF Report",type="secondary",use_container_width=True):
+            if curve is None or td is None:
+                st.error("The report needs a successful calculation and a flowrate curve. Check the rheology and geometry, then calculate again.")
+            else:
+                meta={"well_name":well_name,"project":project,"client":client,"location":location,"prepared_by":prepared_by,"report_number":report_number,"revision":revision,"report_date":report_date.strftime("%d %B %Y"),"assessment_type":"Preliminary Hydraulic & Hole Cleaning Assessment"}
+                r["well_name"]=well_name; r["traj"]=traj_display; r["pc"]=previous_casing_depth; r["td"]=td; r["oh"]=oh_hole; r["casing"]=casing_data; r["mw"]=mw; r["r600"]=r600; r["r300"]=r300; r["pv"]=r["pv"]; r["yp"]=r["yp"]; r["n"]=r["n"]; r["k"]=r["k"]; r["Q"]=Q; r["tfa"]=tfa; r["rop"]=rop; r["cutting_size"]=cutting_size; r["cutting_sg"]=cutting_sg; r["surface"]=surface; r["motor"]=motor; r["drill_labels"]=r["drill_labels"]; r["drill_values"]=r["drill_values"]; r["ann_labels"]=r["ann_labels"]; r["ann_values"]=r["ann_values"]
+                if r.get("geom_mode")=="survey":
+                    r["inc"]=r.get("inc", inc)
+                else:
+                    r["inc"]=inc
+                if r.get("bha_mode")=="complex":
+                    schem_hw,schem_dc=r["hwdp_len"],r["dc_len"]
+                else:
+                    r["dp_len"]=r["dp_len"]; r["hwdp_len"]=hwdp_len; r["dc_len"]=dc_len; r["dp_od"]=dp_od; r["dp_id"]=dp_id; r["hwdp_od"]=hwdp_od; r["hwdp_id"]=hwdp_id; r["dc_od"]=dc_od; r["dc_id"]=dc_id; r["avg_joint_length"]=avg_joint_length; r["dp_tj_id"]=dp_tj_id; r["hwdp_tj_id"]=hwdp_tj_id
+                    schem_hw,schem_dc=hwdp_len,dc_len
+                pdf=make_pdf(r,meta,render_schematic(td,previous_casing_depth,r["dp_len"],schem_hw,schem_dc),curve)
+                st.download_button("Download PDF Report",data=pdf,file_name=f"{well_name}_PDHA_Report_Rev{revision}.pdf",mime="application/pdf",use_container_width=True)
 
-st.caption("Preliminary engineering assessment only. Hydraulic equations and hole-cleaning correlations should be verified against licensed API RP 13D and applicable field/vendor data before operational use.")
+    st.caption("Preliminary engineering assessment only. Hydraulic equations and hole-cleaning correlations should be verified against licensed API RP 13D and applicable field/vendor data before operational use.")
+
+if __name__ == "__main__":
+    main()
